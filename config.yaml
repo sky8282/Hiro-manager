@@ -1,0 +1,16 @@
+# web界面设置
+server:
+  web_listen: "0.0.0.0:8080"
+
+# 解密后端配置
+wrapper:
+  python_bin: "python3"
+  path: "./Hiro.py"
+  state_file: "manager.json"
+  restart_patterns: []
+
+# 区域聚合 HTTP 负载均衡端口（对应下载站与音乐服）
+cn:
+  listen-port: "0.0.0.0:7001"
+us:
+  listen-port: "0.0.0.0:8001"
