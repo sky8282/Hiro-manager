@@ -7,7 +7,9 @@ wrapper:
   python_bin: "python3"
   path: "./Hiro.py"
   state_file: "manager.json"
-  restart_patterns: []
+  restart_patterns:
+    - "Session expired"
+    - "Connection reset"
 
 # 区域聚合 HTTP 负载均衡端口（对应下载站与音乐服）
 cn:

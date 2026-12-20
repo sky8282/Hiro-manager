@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -16,6 +17,20 @@ from .live import (
 
 SYNC_TYPE_TRACK = 302
 SYNC_TYPE_LEASE = 308
+_DISPATCH_TLS = threading.local()
+
+
+def prepare_dispatch_sbsync(*, bootstrap: bool) -> None:
+    """Request bootstrap sbsync generation for this thread's next dispatch call."""
+    _DISPATCH_TLS.next_bootstrap = bool(bootstrap)
+
+
+def consume_dispatch_sbsync() -> bytes | None:
+    """Return and clear the sbsync packet captured by the last dispatch call."""
+    packet = getattr(_DISPATCH_TLS, 'last_packet', None)
+    _DISPATCH_TLS.last_packet = None
+    _DISPATCH_TLS.next_bootstrap = False
+    return packet
 
 LEASE_ACTION_START = 'lease-start'
 LEASE_ACTION_RENEW = 'lease-renew'
@@ -75,8 +90,10 @@ def build_sbsync(
     profile,
     dsid,
     sync_type: int = SYNC_TYPE_TRACK,
+    *,
+    bootstrap: bool = False,
 ) -> bytes:
-    """Return a 708-byte sbsync packet bound to this profile and dsid."""
+    """Return a 628-byte bootstrap or 708-byte sbsync packet for this profile."""
     if dsid is None or str(dsid).strip() == '':
         raise ValueError('dsid is required for sbsync generation')
     effective_mid18 = sbsync_mod.machine_id18_from_guid(getattr(profile, 'guid', ''))
@@ -85,16 +102,20 @@ def build_sbsync(
         sync_type=int(sync_type),
         in60=bytes(profile.state.profile_data),
         machine_id18=effective_mid18,
+        bootstrap=bootstrap,
     )
 
 
-def dispatch_document(store_client, session, profile, adam_id, *,
-                      sync_type: int = SYNC_TYPE_TRACK, kbsync: bytes = b'',
-                      guid: str | None = None) -> dict:
-    """POST the plist form of subPlaybackDispatch and return the decoded document."""
-    packet = build_sbsync(profile, session.dsid, sync_type)
+def dispatch_document_with_sbsync(store_client, session, profile, adam_id, *,
+                                  sync_type: int = SYNC_TYPE_TRACK, kbsync: bytes = b'',
+                                  guid: str | None = None,
+                                  bootstrap: bool = False) -> tuple[dict, bytes]:
+    """POST subPlaybackDispatch and return ``(document, sbsync_packet)``."""
+    packet = build_sbsync(
+        profile, session.dsid, sync_type, bootstrap=bootstrap,
+    )
     effective_guid = guid or getattr(profile, 'guid', None) or session.guid
-    return request_sub_playback_dispatch(
+    document = request_sub_playback_dispatch(
         store_client,
         session,
         adam_id,
@@ -103,6 +124,24 @@ def dispatch_document(store_client, session, profile, adam_id, *,
         guid=effective_guid,
         require_items=False,
     )
+    return document, packet
+
+
+def dispatch_document(store_client, session, profile, adam_id, *,
+                      sync_type: int = SYNC_TYPE_TRACK, kbsync: bytes = b'',
+                      guid: str | None = None,
+                      bootstrap: bool | None = None) -> dict:
+    """POST the plist form of subPlaybackDispatch and return the decoded document."""
+    if bootstrap is None:
+        bootstrap = bool(getattr(_DISPATCH_TLS, 'next_bootstrap', False))
+    _DISPATCH_TLS.next_bootstrap = False
+    _DISPATCH_TLS.last_packet = None
+    document, packet = dispatch_document_with_sbsync(
+        store_client, session, profile, adam_id,
+        sync_type=sync_type, kbsync=kbsync, guid=guid, bootstrap=bootstrap,
+    )
+    _DISPATCH_TLS.last_packet = packet
+    return document
 
 
 def _validate_lease_document(document: dict, action: str) -> tuple[int, bool | None, bytes | None]:

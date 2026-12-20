@@ -8,16 +8,19 @@ import _ssl
 import ssl
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
+from urllib.parse import urlsplit
 
 import httpx
 
+from .certs import is_apple_gsa_host, load_extra_trust_anchors
 from .errors import NetError, ssl_error_hint
 from .log import get_logger, sanitize_url
 
 DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-DEFAULT_RETRIES = 2
+DEFAULT_RETRIES = 8
 DEFAULT_BACKOFF_BASE = 0.5
 _RETRYABLE_METHODS = frozenset({'GET', 'HEAD'})
 _RETRYABLE_EXCEPTIONS = (
@@ -26,6 +29,86 @@ _RETRYABLE_EXCEPTIONS = (
     httpx.ReadTimeout,
 )
 _log = get_logger('net')
+
+DEFAULT_STREAM_IDLE_TIMEOUT = 60.0
+DEFAULT_STREAM_CHUNK_SIZE = 65536
+
+
+class StreamIdleTimeout(NetError):
+    """Raised when a streamed response delivers no bytes within the idle budget."""
+
+    retryable: bool = True
+
+
+class StreamRangeError(NetError):
+    """Raised when a resume request cannot be honored without corrupting output."""
+
+    retryable: bool = False
+
+
+def _has_header(headers: dict, name: str) -> bool:
+    "Case-insensitive check for a header key in a plain dict."
+    target = name.lower()
+    return any(str(key).lower() == target for key in headers)
+
+
+class _IdleTimeoutWatchdog:
+    "Background inactivity timer that fires a callback after a period without a kick."
+
+    def __init__(self, timeout: float, on_timeout, *, clock=time.monotonic) -> None:
+        if timeout <= 0:
+            raise ValueError('timeout must be > 0')
+        self._timeout = float(timeout)
+        self._on_timeout = on_timeout
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._last = clock()
+        self._stop_event = threading.Event()
+        self._stopped = False
+        self._fired = False
+        self._thread = threading.Thread(target=self._run, name='hiro-stream-watchdog', daemon=True)
+
+    @property
+    def fired(self) -> bool:
+        "Whether the watchdog has already fired."
+        with self._lock:
+            return self._fired
+
+    def start(self) -> None:
+        "Start the background timer thread."
+        self._thread.start()
+
+    def kick(self) -> None:
+        "Record activity so the idle countdown restarts."
+        with self._lock:
+            self._last = self._clock()
+
+    def stop(self) -> None:
+        "Stop the timer and wait briefly for the thread to exit."
+        with self._lock:
+            self._stopped = True
+        self._stop_event.set()
+        if self._thread.is_alive() and threading.current_thread() is not self._thread:
+            self._thread.join(timeout=max(1.0, self._timeout * 2))
+
+    def check(self) -> bool:
+        "Evaluate once; fire the callback if the idle budget has elapsed."
+        with self._lock:
+            if self._stopped or self._fired:
+                return self._fired
+            if self._clock() - self._last < self._timeout:
+                return False
+            self._fired = True
+        self._on_timeout()
+        return True
+
+    def _run(self) -> None:
+        interval = min(self._timeout / 4.0, 0.25)
+        if interval <= 0:
+            interval = 0.05
+        while not self._stop_event.wait(interval):
+            if self.check():
+                return
 
 _ORIGINAL_SSL_CONTEXT = ssl.SSLContext
 _TRUSTSTORE_INJECTED = False
@@ -74,7 +157,12 @@ def _new_raw_ssl_context(protocol: int) -> ssl.SSLContext:
     return context
 
 
-def _build_ssl_context(cafile: str | None, insecure: bool) -> tuple[ssl.SSLContext, bool]:
+def _build_ssl_context(
+    cafile: str | None,
+    insecure: bool,
+    *,
+    include_apple_roots: bool = False,
+) -> tuple[ssl.SSLContext, bool]:
     """Construct the SSLContext and report whether truststore is active for it."""
     if insecure:
         context = _new_raw_ssl_context(ssl.PROTOCOL_TLS_CLIENT)
@@ -87,9 +175,14 @@ def _build_ssl_context(cafile: str | None, insecure: bool) -> tuple[ssl.SSLConte
         _set_raw_verify_mode(context, ssl.CERT_REQUIRED)
         context.check_hostname = True
         context.load_verify_locations(cafile=cafile)
+        if include_apple_roots:
+            load_extra_trust_anchors(context)
         return context, False
 
-    if _try_inject_truststore():
+    # Bundled Apple private roots are loaded onto a raw OpenSSL context rather
+    # than truststore.SSLContext because OS verifiers (e.g. Windows Schannel)
+    # do not consult OpenSSL cadata loaded on the wrapper.
+    if not include_apple_roots and _try_inject_truststore():
         try:
             import truststore
             return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT), True
@@ -100,7 +193,25 @@ def _build_ssl_context(cafile: str | None, insecure: bool) -> tuple[ssl.SSLConte
     _set_raw_verify_mode(context, ssl.CERT_REQUIRED)
     context.check_hostname = True
     context.load_default_certs(ssl.Purpose.SERVER_AUTH)
+    if include_apple_roots:
+        load_extra_trust_anchors(context)
     return context, False
+
+
+def _guard_gsa_redirect(response: httpx.Response) -> None:
+    """Refuse redirects from Apple GSA hosts to non-HTTPS or non-GSA targets."""
+    if not response.is_redirect:
+        return
+    location = response.headers.get('location')
+    if not location:
+        return
+    target = response.url.join(location)
+    if target.scheme.lower() != 'https' or not is_apple_gsa_host(target.host or ''):
+        raise NetError(
+            'refusing GSA redirect to non-GSA target',
+            url=str(response.url),
+            reason=f'redirect target {target.scheme}://{target.host or ""}',
+        )
 
 
 def _http2_available() -> bool:
@@ -162,21 +273,6 @@ def _merge_headers(user_agent: str, headers: dict | None) -> dict[str, str]:
         for key, value in headers.items():
             merged[str(key)] = str(value)
     return merged
-
-
-def _is_cached_response(raw_headers: tuple) -> bool:
-    for key, value in raw_headers:
-        k = str(key).lower()
-        if k == 'age':
-            try:
-                if float(str(value).strip()) > 0:
-                    return True
-            except (TypeError, ValueError):
-                pass
-        elif k in ('x-cache', 'x-cache-status', 'x-cache-lookup'):
-            if 'hit' in str(value).lower():
-                return True
-    return False
 
 
 @dataclass(frozen=True)
@@ -248,10 +344,15 @@ class HttpClient:
         self.user_agent = user_agent
         self.retries = int(retries)
         self.backoff_base = float(backoff_base)
+        self._cafile = cafile
+        self._insecure = insecure
         self.context, self.truststore_active = _build_ssl_context(cafile, insecure)
         self.proxy = proxy
         self.http2 = _http2_available()
         normalized_proxy = _normalize_proxy(proxy)
+        self._normalized_proxy = normalized_proxy
+        self._gsa_lock = threading.Lock()
+        self._gsa_client: httpx.Client | None = None
         self._client = httpx.Client(
             verify=self.context,
             timeout=self.timeout,
@@ -261,9 +362,44 @@ class HttpClient:
             proxy=normalized_proxy,
         )
 
+    def _gsa_http_client(self) -> httpx.Client:
+        """Lazily build the dedicated httpx.Client scoped to Apple GSA hosts."""
+        with self._gsa_lock:
+            if self._gsa_client is None:
+                gsa_context, _ = _build_ssl_context(
+                    self._cafile,
+                    self._insecure,
+                    include_apple_roots=True,
+                )
+                self._gsa_client = httpx.Client(
+                    verify=gsa_context,
+                    timeout=self.timeout,
+                    http2=self.http2,
+                    trust_env=True,
+                    limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
+                    proxy=self._normalized_proxy,
+                    event_hooks={'response': [_guard_gsa_redirect]},
+                )
+            return self._gsa_client
+
+    def _client_for_url(self, url: str) -> httpx.Client:
+        """Select the GSA-scoped client for HTTPS Apple GSA URLs, else the default client."""
+        parsed = urlsplit(url)
+        if (
+            parsed.scheme.lower() == 'https'
+            and is_apple_gsa_host(parsed.hostname or '')
+            and not isinstance(getattr(self._client, '_transport', None), httpx.MockTransport)
+        ):
+            return self._gsa_http_client()
+        return self._client
+
     def close(self) -> None:
-        """Close the underlying ``httpx.Client`` connection pool."""
+        """Close the underlying ``httpx.Client`` connection pool(s)."""
         self._client.close()
+        with self._gsa_lock:
+            if self._gsa_client is not None:
+                self._gsa_client.close()
+                self._gsa_client = None
 
     def __enter__(self) -> HttpClient:
         return self
@@ -272,7 +408,8 @@ class HttpClient:
         self.close()
 
     def request(self, method: str, url: str, *, headers: dict | None = None,
-                body: bytes | None = None, retries: int | None = None) -> Response:
+                body: bytes | None = None, retries: int | None = None,
+                timeout: float | None = None) -> Response:
         """Execute an HTTP request with retry handling for idempotent methods and clock sync."""
         method_upper = method.upper()
         merged = _merge_headers(self.user_agent, headers)
@@ -281,17 +418,21 @@ class HttpClient:
         configured_retries = self.retries if retries is None else int(retries)
         if configured_retries < 0:
             raise ValueError('retries must be >= 0')
+        effective_timeout = self.timeout if timeout is None else float(timeout)
+        if effective_timeout <= 0:
+            raise ValueError('timeout must be > 0')
         max_retries = configured_retries if method_upper in _RETRYABLE_METHODS else 0
 
+        client = self._client_for_url(url)
         attempt = 0
         while True:
             try:
-                reply = self._client.request(
+                reply = client.request(
                     method_upper,
                     url,
                     headers=merged,
                     content=content,
-                    timeout=self.timeout,
+                    timeout=effective_timeout,
                     follow_redirects=follow_redirects,
                 )
                 break
@@ -325,8 +466,7 @@ class HttpClient:
 
         raw_headers = tuple(reply.headers.multi_items())
         reply_headers = dict(raw_headers)
-        if not _is_cached_response(raw_headers):
-            self.clock.update_from_headers(reply_headers)
+        self.clock.update_from_headers(reply_headers)
         return Response(
             status=reply.status_code,
             headers=reply_headers,
@@ -342,3 +482,93 @@ class HttpClient:
     def post(self, url: str, body: bytes, **kwargs) -> Response:
         """Send an HTTP POST request with a raw byte payload via :meth:`request`."""
         return self.request('POST', url, body=body, **kwargs)
+
+    def stream_bytes(
+        self,
+        url: str,
+        start: int = 0,
+        *,
+        headers: dict | None = None,
+        idle_timeout: float | None = DEFAULT_STREAM_IDLE_TIMEOUT,
+        chunk_size: int = DEFAULT_STREAM_CHUNK_SIZE,
+    ) -> Iterator[bytes]:
+        """Stream a URL body from ``start`` with HTTP Range and an idle watchdog.
+
+        Yields raw byte chunks. A stall longer than ``idle_timeout`` seconds
+        raises :class:`StreamIdleTimeout` (retryable) after closing the
+        connection to unblock the read. ``status == 416`` yields nothing. When
+        ``start`` is non-zero the server must honour ``Range`` (a 200 response
+        raises :class:`StreamRangeError`).
+        """
+        if start < 0:
+            raise ValueError('start must be >= 0')
+        if chunk_size <= 0:
+            raise ValueError('chunk_size must be > 0')
+        merged = _merge_headers(self.user_agent, headers)
+        if not (headers and _has_header(headers, 'accept-encoding')):
+            merged['Accept-Encoding'] = 'identity'
+        if start:
+            merged['Range'] = 'bytes=%d-' % start
+        timeout = httpx.Timeout(connect=self.timeout, read=None, write=self.timeout, pool=self.timeout)
+        timed_out = threading.Event()
+        response_holder: list[httpx.Response] = []
+
+        def _on_timeout() -> None:
+            timed_out.set()
+            for response in response_holder:
+                try:
+                    response.close()
+                except Exception:  # noqa: BLE001 - best-effort unblock of the reader
+                    pass
+
+        with self._client.stream('GET', url, headers=merged, timeout=timeout, follow_redirects=True) as response:
+            response_holder.append(response)
+            status = int(response.status_code)
+            if start and status == 200:
+                raise StreamRangeError('server ignored Range request', url=url, reason='HTTP 200 for ranged resume')
+            if status == 416:
+                return
+            if status not in (200, 206):
+                raise NetError('stream HTTP %d' % status, url=url, reason='HTTP %d' % status)
+            self.clock.update_from_headers(dict(response.headers))
+            watchdog: _IdleTimeoutWatchdog | None = None
+            if idle_timeout is not None and idle_timeout > 0:
+                watchdog = _IdleTimeoutWatchdog(float(idle_timeout), _on_timeout)
+                watchdog.start()
+            try:
+                for chunk in response.iter_bytes(chunk_size):
+                    if timed_out.is_set():
+                        break
+                    if watchdog is not None:
+                        watchdog.kick()
+                    if chunk:
+                        yield chunk
+                if timed_out.is_set():
+                    raise StreamIdleTimeout('stream idle timeout', url=url, reason='no data for %ss' % idle_timeout)
+            except (httpx.HTTPError, OSError) as error:
+                if timed_out.is_set():
+                    raise StreamIdleTimeout('stream idle timeout', url=url, reason='no data for %ss' % idle_timeout) from error
+                detail = (str(error) or error.__class__.__name__)[:160]
+                raise NetError('stream transport failure', url=url, reason=detail) from error
+            finally:
+                if watchdog is not None:
+                    watchdog.stop()
+
+
+def stream_bytes(
+    client: HttpClient,
+    url: str,
+    start: int = 0,
+    *,
+    headers: dict | None = None,
+    idle_timeout: float | None = DEFAULT_STREAM_IDLE_TIMEOUT,
+    chunk_size: int = DEFAULT_STREAM_CHUNK_SIZE,
+) -> Iterator[bytes]:
+    """Module-level convenience wrapper around :meth:`HttpClient.stream_bytes`."""
+    return client.stream_bytes(
+        url,
+        start,
+        headers=headers,
+        idle_timeout=idle_timeout,
+        chunk_size=chunk_size,
+    )

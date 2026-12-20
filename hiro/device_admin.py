@@ -1432,14 +1432,14 @@ def _open_remote_slot_context(
             insecure=insecure,
             retries=retries,
         )
-        raw_http = lambda url, body=b"", headers=None, method="POST": http_client.request(
-            method, url, headers=headers, body=body or None
+        raw_http = lambda url, body=b"", headers=None, method="POST", **kwargs: http_client.request(
+            method, url, headers=headers, body=body or None, **kwargs
         )
     elif callable(http):
         raw_http = http
     else:
-        raw_http = lambda url, body=b"", headers=None, method="POST": http.request(
-            method, url, headers=headers, body=body or None
+        raw_http = lambda url, body=b"", headers=None, method="POST", **kwargs: http.request(
+            method, url, headers=headers, body=body or None, **kwargs
         )
 
     resolved_bag_url = bag_url or STORE_BAG_URL

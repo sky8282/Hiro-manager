@@ -20,6 +20,8 @@ TLV3_CONST0 = struct.pack('>I', 0x0)
 TLV4_VERSION = bytes.fromhex('01490000')
 TLV12_CONST16 = bytes.fromhex('00000001000000000000000000000000')
 TLV13_CONST12 = bytes.fromhex('000000010000000005000002')
+BOOTSTRAP_TLV10 = bytes.fromhex('000000000405060708090a0b0c0d0e0f10')
+BOOTSTRAP_TLV13 = bytes(4)
 FSI_EXPIRY_WINDOW_SECONDS = 30 * 86400
 PROV_BLOB_DEFAULT_LEN = 103
 
@@ -157,6 +159,75 @@ def build_plaintext_672(
     return plain
 
 
+def build_bootstrap_plaintext_592(
+    dsid: int,
+    sync_type: int,
+    in60: bytes,
+    *,
+    timestamp: Optional[int] = None,
+    nonce4: Optional[bytes] = None,
+    tlv8: Optional[bytes] = None,
+    tlv_pads: Optional[list[bytes]] = None,
+) -> bytes:
+    """装配无既有 sids 时的 592B 引导 sbsync 明文."""
+    if len(in60) != 60:
+        raise ValueError(f'in60 must be 60 bytes, got {len(in60)}')
+    ts = int(time.time()) if timestamp is None else int(timestamp)
+    n4 = os.urandom(4) if nonce4 is None else nonce4
+    t8 = os.urandom(48) if tlv8 is None else tlv8
+    if len(n4) != 4:
+        raise ValueError(f'nonce4 must be 4 bytes, got {len(n4)}')
+    if len(t8) != 48:
+        raise ValueError(f'tlv8 must be 48 bytes, got {len(t8)}')
+    values = [
+        struct.pack('>I', sync_type),
+        struct.pack('>Q', dsid),
+        TLV2_CONST42,
+        TLV3_CONST0,
+        TLV4_VERSION,
+        struct.pack('>Q', ts),
+        in60,
+        n4,
+        t8,
+        bytes(16),
+        BOOTSTRAP_TLV10,
+        bytes(8),
+        TLV12_CONST16,
+        BOOTSTRAP_TLV13,
+    ]
+    if tlv_pads is not None and len(tlv_pads) != 14:
+        raise ValueError(f'tlv_pads must have 14 entries, got {len(tlv_pads)}')
+    chunks: list[bytes] = []
+    for idx, ((_, tag, default_plen, _), val) in enumerate(zip(TLV_TAGS, values)):
+        plen = 32 if idx == 10 else default_plen
+        vlen = len(val)
+        pad_len = plen - vlen
+        if pad_len < 0:
+            raise ValueError(f'TLV #{idx} value length {vlen} exceeds plen {plen}')
+        if tlv_pads is not None:
+            pad = tlv_pads[idx]
+            if len(pad) != pad_len:
+                raise ValueError(f'TLV #{idx} pad length mismatch: expected {pad_len}, got {len(pad)}')
+        else:
+            pad = os.urandom(pad_len)
+        chunks.append(tag + struct.pack('>II', plen, vlen) + val + pad)
+    plain = b''.join(chunks)
+    assert len(plain) == 592, f'plain length={len(plain)}'
+    return plain
+
+
+def _seal_sbsync(plain: bytes, dsid: int, machine_id18: bytes, context: bytes) -> bytes:
+    if len(context) != 12:
+        raise ValueError(f'context must be 12 bytes, got {len(context)}')
+    if len(plain) % 16:
+        raise ValueError(f'sbsync plaintext must be 16-byte aligned, got {len(plain)}')
+    _, mac_key, raw_k16 = derive_keys(context, dsid=dsid, machine_id18=machine_id18)
+    ciphertext = cbc_encrypt(raw_k16, INNER_IV_16B, plain)
+    body = HEADER_4B + context + ciphertext
+    mac20 = hmac.new(mac_key, body, hashlib.sha1).digest()
+    return body + mac20
+
+
 def generate_sbsync(
     dsid: int,
     sync_type: int,
@@ -173,34 +244,37 @@ def generate_sbsync(
     tlv12: bytes = TLV12_CONST16,
     tlv13: bytes = TLV13_CONST12,
     tlv_pads: Optional[list[bytes]] = None,
+    bootstrap: bool = False,
 ) -> bytes:
-    """生成完整 708B sbsync 输出包.
-
-    结构: HEADER_4B(4) || context(12) || AES-128-CBC(raw_k16, IV16, plain672)(672) || HMAC-SHA1(mac_key, body688)(20).
-    """
+    """生成完整 sbsync 输出包（普通 708B，或 ``bootstrap=True`` 时 628B 引导包）."""
     ctx = os.urandom(12) if context is None else context
-    if len(ctx) != 12:
-        raise ValueError(f'context must be 12 bytes, got {len(ctx)}')
-    _, mac_key, raw_k16 = derive_keys(ctx, dsid=dsid, machine_id18=machine_id18)
-    plain672 = build_plaintext_672(
-        dsid=dsid,
-        sync_type=sync_type,
-        in60=in60,
-        timestamp=timestamp,
-        nonce4=nonce4,
-        tlv8=tlv8,
-        tlv9=tlv9,
-        tlv10=tlv10,
-        tlv11=tlv11,
-        tlv12=tlv12,
-        tlv13=tlv13,
-        tlv_pads=tlv_pads,
-    )
-    ct672 = cbc_encrypt(raw_k16, INNER_IV_16B, plain672)
-    body688 = HEADER_4B + ctx + ct672
-    mac20 = hmac.new(mac_key, body688, hashlib.sha1).digest()
-    pkt = body688 + mac20
-    assert len(pkt) == 708
+    if bootstrap:
+        plain = build_bootstrap_plaintext_592(
+            dsid=dsid,
+            sync_type=sync_type,
+            in60=in60,
+            timestamp=timestamp,
+            nonce4=nonce4,
+            tlv8=tlv8,
+            tlv_pads=tlv_pads,
+        )
+    else:
+        plain = build_plaintext_672(
+            dsid=dsid,
+            sync_type=sync_type,
+            in60=in60,
+            timestamp=timestamp,
+            nonce4=nonce4,
+            tlv8=tlv8,
+            tlv9=tlv9,
+            tlv10=tlv10,
+            tlv11=tlv11,
+            tlv12=tlv12,
+            tlv13=tlv13,
+            tlv_pads=tlv_pads,
+        )
+    pkt = _seal_sbsync(plain, dsid=dsid, machine_id18=machine_id18, context=ctx)
+    assert len(pkt) == (628 if bootstrap else 708)
     return pkt
 
 
@@ -208,17 +282,35 @@ def parse_plaintext_672(plain_672b: bytes) -> list[dict]:
     """解析 672B 明文中的 14 条 16B 对齐 TLV（保留实际 vlen 与 pad）."""
     if len(plain_672b) != 672:
         raise ValueError(f'plain_672b must be 672 bytes, got {len(plain_672b)}')
+    return _parse_plaintext_tlvs(plain_672b, bootstrap=False)
+
+
+def parse_bootstrap_plaintext_592(plain_592b: bytes) -> list[dict]:
+    """解析 592B 引导 sbsync 明文中的 14 条 TLV."""
+    if len(plain_592b) != 592:
+        raise ValueError(f'plain_592b must be 592 bytes, got {len(plain_592b)}')
+    return _parse_plaintext_tlvs(plain_592b, bootstrap=True)
+
+
+def _parse_plaintext_tlvs(plain: bytes, *, bootstrap: bool) -> list[dict]:
     out = []
     off = 0
-    for idx, (name, exp_tag, exp_plen, exp_vlen) in enumerate(TLV_TAGS):
-        if off + 16 > 672:
-            raise ValueError(f'TLV #{idx} header exceeds 672B plaintext at offset {off}')
-        tag = plain_672b[off:off + 8]
-        plen, vlen = struct.unpack('>II', plain_672b[off + 8:off + 16])
-        if vlen > plen or off + 16 + plen > 672:
+    for idx, (name, exp_tag, default_plen, default_vlen) in enumerate(TLV_TAGS):
+        if off + 16 > len(plain):
+            raise ValueError(f'TLV #{idx} header exceeds {len(plain)}B plaintext at offset {off}')
+        tag = plain[off:off + 8]
+        plen, vlen = struct.unpack('>II', plain[off + 8:off + 16])
+        if vlen > plen or off + 16 + plen > len(plain):
             raise ValueError(f'TLV #{idx} invalid lengths plen={plen} vlen={vlen} at offset {off}')
-        val = plain_672b[off + 16:off + 16 + vlen]
-        pad = plain_672b[off + 16 + vlen:off + 16 + plen]
+        val = plain[off + 16:off + 16 + vlen]
+        pad = plain[off + 16 + vlen:off + 16 + plen]
+        exp_plen = 32 if bootstrap and idx == 10 else default_plen
+        exp_vlen = default_vlen
+        if bootstrap:
+            if idx == 10:
+                exp_vlen = len(BOOTSTRAP_TLV10)
+            elif idx == 13:
+                exp_vlen = len(BOOTSTRAP_TLV13)
         out.append({
             'idx': idx,
             'name': name,
@@ -231,7 +323,7 @@ def parse_plaintext_672(plain_672b: bytes) -> list[dict]:
             'pad': pad,
         })
         off += 16 + plen
-    if off != 672:
+    if off != len(plain):
         raise ValueError(f'TLV total offset mismatch: {off}')
     return out
 
@@ -241,22 +333,23 @@ def decrypt_sbsync(
     dsid: int,
     machine_id18: bytes,
 ) -> dict:
-    """离线校验 MAC 并解密 708B sbsync 包，返回 14 条 TLV 明文结构."""
-    if len(pkt_708b) != 708:
-        raise ValueError(f'packet must be 708 bytes, got {len(pkt_708b)}')
+    """离线校验 MAC 并解密 628/708B sbsync 包，返回 14 条 TLV 明文结构."""
+    if len(pkt_708b) not in (628, 708):
+        raise ValueError(f'packet must be 628 or 708 bytes, got {len(pkt_708b)}')
+    bootstrap = len(pkt_708b) == 628
     hdr = pkt_708b[:4]
     ctx = pkt_708b[4:16]
-    ct672 = pkt_708b[16:688]
-    mac20 = pkt_708b[688:708]
+    ct = pkt_708b[16:-20]
+    mac20 = pkt_708b[-20:]
     h20, mac_key, raw_k16 = derive_keys(ctx, dsid=dsid, machine_id18=machine_id18, header_4b=hdr)
-    exp_mac = hmac.new(mac_key, pkt_708b[:688], hashlib.sha1).digest()
+    exp_mac = hmac.new(mac_key, pkt_708b[:-20], hashlib.sha1).digest()
     mac_ok = (exp_mac == mac20)
-    plain672 = cbc_decrypt(raw_k16, INNER_IV_16B, ct672)
+    plaintext = cbc_decrypt(raw_k16, INNER_IV_16B, ct)
     if mac_ok:
-        tlvs = parse_plaintext_672(plain672)
+        tlvs = _parse_plaintext_tlvs(plaintext, bootstrap=bootstrap)
     else:
         try:
-            tlvs = parse_plaintext_672(plain672)
+            tlvs = _parse_plaintext_tlvs(plaintext, bootstrap=bootstrap)
         except ValueError:
             tlvs = []
     return {
@@ -266,6 +359,7 @@ def decrypt_sbsync(
         'h20': h20,
         'mac_key': mac_key,
         'raw_k16': raw_k16,
-        'plain672': plain672,
+        'plain672': plaintext,
+        'plaintext': plaintext,
         'tlvs': tlvs,
     }

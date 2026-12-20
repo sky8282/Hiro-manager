@@ -18,7 +18,10 @@ from .adi_windows import decode_windows_device_key, generate_windows_otp, window
 from ..identity import (
     DeviceIdentity,
     STORE_GUID_LEN,
+    android_client_info,
+    android_user_agent,
     device_id_from_android_id,
+    normalize_android_user_agent,
     store_guid_from_android_id,
 )
 from .provisioning_session import (
@@ -60,6 +63,105 @@ CLIENT_ENVIRONMENTS = {
     ),
 }
 
+# Numeric storefront header -> ISO country code, used to pick a locale and a
+# time zone so store and provisioning headers follow the account's region
+# instead of a single fixed UTC/en-US fingerprint.
+STOREFRONT_COUNTRY_CODES: dict[str, str] = {
+    '143441': 'us', '143442': 'fr', '143443': 'de', '143444': 'gb', '143445': 'at',
+    '143446': 'be', '143447': 'fi', '143448': 'gr', '143449': 'ie', '143450': 'it',
+    '143451': 'lu', '143452': 'nl', '143453': 'pt', '143454': 'es', '143455': 'ca',
+    '143456': 'se', '143457': 'no', '143458': 'dk', '143459': 'ch', '143460': 'au',
+    '143461': 'nz', '143462': 'jp', '143463': 'hk', '143464': 'sg', '143465': 'cn',
+    '143466': 'kr', '143467': 'in', '143468': 'mx', '143469': 'ru', '143470': 'tw',
+    '143471': 'vn', '143472': 'za', '143473': 'my', '143474': 'ph', '143475': 'th',
+    '143476': 'id', '143478': 'pl', '143479': 'sa', '143480': 'tr', '143481': 'ae',
+    '143482': 'hu', '143483': 'cl', '143489': 'cz', '143491': 'il', '143492': 'ua',
+    '143501': 'co', '143503': 'br', '143505': 'ar', '143507': 'pe', '143515': 'mo',
+    '143516': 'eg', '143561': 'ng',
+}
+
+STOREFRONT_REGION: dict[str, tuple[str, str]] = {
+    'us': ('en_US', 'America/New_York'),
+    'gb': ('en_GB', 'Europe/London'),
+    'cn': ('zh_CN', 'Asia/Shanghai'),
+    'jp': ('ja_JP', 'Asia/Tokyo'),
+    'hk': ('zh_HK', 'Asia/Hong_Kong'),
+    'mo': ('zh_MO', 'Asia/Macau'),
+    'tw': ('zh_TW', 'Asia/Taipei'),
+    'kr': ('ko_KR', 'Asia/Seoul'),
+    'de': ('de_DE', 'Europe/Berlin'),
+    'fr': ('fr_FR', 'Europe/Paris'),
+    'au': ('en_AU', 'Australia/Sydney'),
+    'ca': ('en_CA', 'America/Toronto'),
+    'it': ('it_IT', 'Europe/Rome'),
+    'es': ('es_ES', 'Europe/Madrid'),
+    'nl': ('nl_NL', 'Europe/Amsterdam'),
+    'br': ('pt_BR', 'America/Sao_Paulo'),
+    'mx': ('es_MX', 'America/Mexico_City'),
+    'in': ('en_IN', 'Asia/Kolkata'),
+    'sg': ('en_SG', 'Asia/Singapore'),
+    'nz': ('en_NZ', 'Pacific/Auckland'),
+    'se': ('sv_SE', 'Europe/Stockholm'),
+    'no': ('nb_NO', 'Europe/Oslo'),
+    'dk': ('da_DK', 'Europe/Copenhagen'),
+    'fi': ('fi_FI', 'Europe/Helsinki'),
+    'at': ('de_AT', 'Europe/Vienna'),
+    'ch': ('de_CH', 'Europe/Zurich'),
+    'be': ('nl_BE', 'Europe/Brussels'),
+    'ie': ('en_IE', 'Europe/Dublin'),
+    'pt': ('pt_PT', 'Europe/Lisbon'),
+    'gr': ('el_GR', 'Europe/Athens'),
+    'lu': ('fr_LU', 'Europe/Luxembourg'),
+    'tr': ('tr_TR', 'Europe/Istanbul'),
+    'ru': ('ru_RU', 'Europe/Moscow'),
+    'vn': ('vi_VN', 'Asia/Ho_Chi_Minh'),
+    'za': ('en_ZA', 'Africa/Johannesburg'),
+    'my': ('ms_MY', 'Asia/Kuala_Lumpur'),
+    'ph': ('en_PH', 'Asia/Manila'),
+    'th': ('th_TH', 'Asia/Bangkok'),
+    'id': ('id_ID', 'Asia/Jakarta'),
+    'pl': ('pl_PL', 'Europe/Warsaw'),
+    'sa': ('ar_SA', 'Asia/Riyadh'),
+    'ae': ('ar_AE', 'Asia/Dubai'),
+    'hu': ('hu_HU', 'Europe/Budapest'),
+    'cl': ('es_CL', 'America/Santiago'),
+    'cz': ('cs_CZ', 'Europe/Prague'),
+    'il': ('he_IL', 'Asia/Jerusalem'),
+    'ua': ('uk_UA', 'Europe/Kyiv'),
+    'co': ('es_CO', 'America/Bogota'),
+    'ar': ('es_AR', 'America/Argentina/Buenos_Aires'),
+    'pe': ('es_PE', 'America/Lima'),
+    'eg': ('ar_EG', 'Africa/Cairo'),
+    'ng': ('en_NG', 'Africa/Lagos'),
+}
+
+
+
+
+def storefront_country(storefront: str | None, fallback: str = 'us') -> str:
+    """Reduce a numeric storefront header or a two-letter code to a country code."""
+    if not storefront:
+        return fallback
+    raw = str(storefront).strip()
+    if not raw:
+        return fallback
+    if len(raw) == 2 and raw.isalpha():
+        return raw.lower()
+    head = raw.split('-', 1)[0].split(',', 1)[0].strip()
+    if head in STOREFRONT_COUNTRY_CODES:
+        return STOREFRONT_COUNTRY_CODES[head]
+    if len(head) == 2 and head.isalpha():
+        return head.lower()
+    return fallback
+
+
+def storefront_region(storefront: str | None, fallback: str = 'us') -> tuple[str, str]:
+    """Return the locale and IANA time zone for a storefront header."""
+    return STOREFRONT_REGION.get(storefront_country(storefront, fallback), STOREFRONT_REGION['us'])
+
+
+
+
 
 def hardware_hash(android_id: str) -> bytes:
     """Derive a deterministic 20-byte hardware binding digest from ``android_id``."""
@@ -82,11 +184,24 @@ class DeviceProfile:
     local_user_hash: str = ''
     routing_info: str = ''
     platform_name: str = 'store'
+    agent: str = ''
 
     def client_environment(self) -> tuple[str, str, str]:
         """Return ``(user_agent, client_info, app_name)`` matched to ``platform_name``."""
         # User agent, client info and client app name for the login headers.
         return CLIENT_ENVIRONMENTS.get(self.platform_name, CLIENT_ENVIRONMENTS['mac'])
+
+    def user_agent(self) -> str:
+        """Return this profile's User-Agent, deriving a per-device Android agent when unset."""
+        if self.agent:
+            if (self.platform_name or '').lower() in ('', 'store', 'android'):
+                return normalize_android_user_agent(self.agent)
+            return self.agent
+        if (self.platform_name or '').lower() in ('store', 'android'):
+            return android_user_agent(self.android_id)
+        return self.client_environment()[0]
+
+
     @property
     def store_device_id(self) -> str:
         """Return the 36-character UUID device identifier for store and control requests."""
@@ -183,6 +298,7 @@ class DeviceProfile:
             'local_user_hash': self.local_user_hash,
             'routing_info': self.routing_info,
             'platform_name': self.platform_name,
+            'user_agent': self.agent,
             'state': self.state.to_dict(),
         }
 
@@ -199,6 +315,7 @@ class DeviceProfile:
             local_user_hash=data.get('local_user_hash', ''),
             routing_info=data.get('routing_info', ''),
             platform_name=data.get('platform_name', 'store'),
+            agent=data.get('user_agent', ''),
         )
 
 
@@ -233,26 +350,31 @@ def provision_store(http, identity: DeviceIdentity, *, now: float, hardware: byt
         entropy = BodyEntropy(os.urandom(32), os.urandom(20), os.urandom(20), os.urandom(12))
     store_guid = store_guid_from_android_id(identity.android_id)
     device_id = identity.device_id or device_id_from_android_id(identity.android_id)
+    store_agent = android_user_agent(identity.android_id)
+    locale, tz_name = storefront_region(storefront)
+    local_user_hash = hashlib.sha256(device_id.encode('utf-8')).hexdigest()
     adi_headers = {
-        'User-Agent': 'Music/6.0 Android/14 model/Pixel 8 build/1447 (dt:66)',
+        'User-Agent': store_agent,
         'Content-Type': 'application/x-apple-plist',
-        'Accept-Language': 'en-US',
+        'Accept-Language': locale.replace('_', '-'),
     }
     control = {
-        'User-Agent': CONTROL_AGENT,
+        'User-Agent': 'AppleMusic/6.0',
         'Content-Type': 'application/x-www-form-urlencoded',
         'X-Mme-Device-Id': device_id,
-        'X-Apple-I-MD-LU': base64.b64encode(device_id.encode()).decode('ascii'),
-        'X-Apple-Client-App-Name': 'akd',
+        'X-Apple-I-MD-LU': local_user_hash,
+        'X-Apple-Client-App-Name': 'Music',
         'X-Apple-I-Client-Time': _utc(now),
-        'X-Apple-I-TimeZone': 'UTC',
-        'X-Apple-Locale': 'en_US',
-        'X-MMe-Client-Info': CLIENT_INFO,
+        'X-Apple-I-TimeZone': tz_name,
+        'X-Apple-Locale': locale,
+        'X-MMe-Client-Info': android_client_info(identity.android_id),
     }
     bag_response = http(STORE_BAG_URL, b'', adi_headers, 'GET')
     if bag_response.status != 200:
         raise ValueError('bag request failed (HTTP %d)' % bag_response.status)
     bag = _decode(bag_response.body)
+    if isinstance(bag, dict) and isinstance(bag.get('urlBag'), dict):
+        bag = bag['urlBag']
     # The start endpoint normally comes from the GrandSlam URL bag. It can be
     # supplied explicitly because some networks do not serve that lookup.
     if start_url is None:
@@ -264,6 +386,10 @@ def provision_store(http, identity: DeviceIdentity, *, now: float, hardware: byt
     if start_headers:
         control = dict(control)
         control.update(start_headers)
+    effective_lu = local_user_hash
+    for key, value in control.items():
+        if key.lower() == 'x-apple-i-md-lu' and isinstance(value, str):
+            effective_lu = value
     finish_url = bag.get('amd-finish-provisioning')
     if not start_url or not finish_url:
         raise ValueError('provisioning endpoints are missing')
@@ -277,6 +403,23 @@ def provision_store(http, identity: DeviceIdentity, *, now: float, hardware: byt
     session = StoreProvisioningSession(
         spim, os.urandom(64), hardware, entropy, os.urandom(16), int(now),
     )
+    return _finish_store_session(
+        http, session, finish_url=finish_url, adi_headers=adi_headers,
+        store_guid=store_guid, identity=identity, storefront=storefront, device_id=device_id,
+        local_user_hash=effective_lu, agent=store_agent,
+    )
+
+
+def _finish_store_session(http, session, *, finish_url: str, adi_headers: dict,
+                          store_guid: str, identity, storefront: str,
+                          device_id: str, local_user_hash: str = '',
+                          agent: str = '') -> DeviceProfile:
+    """POST a store provisioning packet to ``finish_url`` and build the profile.
+
+    Shared by the GSA-start ``provision_store`` flow and the login-triggered
+    ``provision_store_from_challenge`` flow: both submit the same 260-byte
+    ``clientData`` and extract the same 272-byte store secondary block.
+    """
     finish_body = plistlib.dumps({
         'clientData': base64.b64encode(session.request()).decode('ascii'),
         'guid': store_guid,
@@ -291,11 +434,93 @@ def provision_store(http, identity: DeviceIdentity, *, now: float, hardware: byt
         raise ValueError('transport key must be 16 bytes')
     state = session.finish(setting_info, trust_key)
     return DeviceProfile(
-        android_id=identity.android_id, guid=identity.guid, state=state, storefront=storefront,
+        android_id=getattr(identity, 'android_id', '') or '',
+        guid=identity.guid,
+        state=state,
+        storefront=storefront,
         store_guid=store_guid,
         device_id=device_id,
+        local_user_hash=local_user_hash,
+        agent=agent,
     )
 
+
+def _store_provision_identity_values(identity) -> tuple[bytes, str, str]:
+    """Return ``(hardware_hash, store_guid, device_id)`` for a store identity."""
+    android_id = getattr(identity, 'android_id', '') or ''
+    hardware = getattr(identity, 'hardware_hash', None)
+    if not isinstance(hardware, (bytes, bytearray)) or len(hardware) != 20:
+        hardware = hardware_hash(android_id)
+    if android_id:
+        store_guid = store_guid_from_android_id(android_id)
+    else:
+        guid = getattr(identity, 'guid', '') or ''
+        seed = getattr(identity, 'device_id', '') or guid
+        if len(guid) == STORE_GUID_LEN:
+            store_guid = guid.upper()
+        else:
+            store_guid = hashlib.sha1(
+                ('hiro:store-guid:v1:' + seed).encode('utf-8')
+            ).hexdigest()[:STORE_GUID_LEN].upper()
+    device_id = getattr(identity, 'device_id', '') or (
+        device_id_from_android_id(android_id) if android_id else '')
+    if not device_id:
+        raise ValueError('store provisioning needs a device id or android id')
+    return bytes(hardware), store_guid, device_id
+
+
+def provision_store_from_challenge(http, identity, spim, *, now: float,
+                                   storefront: str = '143441-1,29',
+                                   finish_url: str | None = None,
+                                   hardware: bytes | None = None,
+                                   entropy=None,
+                                   user_agent: str | None = None,
+                                   locale: str | None = None) -> DeviceProfile:
+    """Provision a fresh store profile from an AMD SP challenge captured at login.
+
+    ``spim`` is the decoded ``x-...-amd-data`` header (about 347 bytes) from the
+    native ``AMD-Action::SP`` reply. The finish step posts the 260-byte
+    ``clientData`` with Android adi headers only — real Android UA and the
+    storefront locale, never the macOS control-agent header set — then reuses the
+    same 272-byte store-secondary extraction as ``provision_store``.
+    """
+    if isinstance(spim, (bytes, bytearray)):
+        challenge = bytes(spim)
+    else:
+        raw = str(spim)
+        challenge = base64.b64decode(raw + '=' * (-len(raw) % 4))
+    resolved_hardware, store_guid, device_id = _store_provision_identity_values(identity)
+    if hardware is not None:
+        if len(hardware) != 20:
+            raise ValueError('hardware hash must be 20 bytes')
+        resolved_hardware = bytes(hardware)
+    if entropy is None:
+        entropy = BodyEntropy(os.urandom(32), os.urandom(20), os.urandom(20), os.urandom(12))
+    android_id = getattr(identity, 'android_id', '') or ''
+    agent = (user_agent or (android_user_agent(android_id) if android_id else None)
+             or CLIENT_ENVIRONMENTS['android'][0])
+    language = locale or storefront_region(storefront)[0].replace('_', '-')
+    adi_headers = {
+        'User-Agent': agent,
+        'Content-Type': 'application/x-apple-plist',
+        'Accept-Language': language,
+    }
+    if finish_url is None:
+        bag_response = http(STORE_BAG_URL, b'', adi_headers, 'GET')
+        if bag_response.status != 200:
+            raise ValueError('bag request failed (HTTP %d)' % bag_response.status)
+        bag = _decode(bag_response.body)
+        finish_url = bag.get('amd-finish-provisioning')
+    if not isinstance(finish_url, str) or not finish_url:
+        raise ValueError('store provisioning endpoint is missing')
+    session = StoreProvisioningSession(
+        challenge, os.urandom(64), resolved_hardware, entropy, os.urandom(16), int(now),
+    )
+    return _finish_store_session(
+        http, session, finish_url=finish_url, adi_headers=adi_headers,
+        store_guid=store_guid, identity=identity, storefront=storefront, device_id=device_id,
+        agent=agent,
+    )
 
 def provision_windows_device(
     http,

@@ -10,9 +10,19 @@ import tomllib
 from typing import Any, Sequence
 
 from .errors import ConfigError
+from .live import validate_artwork_format
 from .media_pipeline import validate_concurrency
-from .radio import validate_radio_duration, validate_radio_track_limit
-from .urls import parse_track_selection, validate_name_template, validate_quality, validate_video_quality
+from .radio import validate_radio_duration, validate_radio_track_limit, validate_subtitles_mode
+from .urls import (
+    parse_track_selection,
+    validate_dir_template,
+    validate_disc_dir_template,
+    validate_name_template,
+    validate_quality,
+    validate_quality_priority,
+    validate_template_tag,
+    validate_video_quality,
+)
 
 DEFAULT_CONFIG_FILENAME = "hiro.toml"
 
@@ -56,6 +66,9 @@ _BOOL_KEYS = frozenset({
     "net",
     "selftest",
     "no_sap",
+    "ffmpeg_verify",
+    "save_playlist",
+    "lease",
 })
 
 _INVERTED_BOOL_PAIRS: dict[str, tuple[str, bool]] = {
@@ -68,6 +81,24 @@ _INVERTED_BOOL_PAIRS: dict[str, tuple[str, bool]] = {
     "lyrics": ("fetch_lyrics", False),
     "fetch_lyrics": ("fetch_lyrics", False),
     "no_lyrics": ("fetch_lyrics", True),
+    "alac_repair": ("no_alac_repair", True),
+    "no_alac_repair": ("no_alac_repair", False),
+    "embed_lyrics": ("embed_lyrics", False),
+    "no_embed_lyrics": ("embed_lyrics", True),
+    "lyrics_sidecar": ("lyrics_sidecar", False),
+    "no_lyrics_sidecar": ("lyrics_sidecar", True),
+    "embed_artwork": ("embed_artwork", False),
+    "no_embed_artwork": ("embed_artwork", True),
+    "artwork_sidecar": ("artwork_sidecar", False),
+    "no_artwork_sidecar": ("artwork_sidecar", True),
+    "save_sidecars": ("save_sidecars", False),
+    "no_sidecars": ("save_sidecars", True),
+    "progressive": ("progressive", False),
+    "no_progressive": ("progressive", True),
+    "resume": ("resume", False),
+    "no_resume": ("resume", True),
+    "fsync": ("fsync", False),
+    "no_fsync": ("fsync", True),
 }
 
 
@@ -218,6 +249,41 @@ def _validate_section_entries(raw: dict[str, Any], *, path: Path, section: str) 
             parsed["quality"] = validate_quality(raw_quality)
             continue
 
+        if key == "quality_priority":
+            if isinstance(value, list):
+                items: list[str] = []
+                for idx, entry in enumerate(value):
+                    if not isinstance(entry, str) or not entry.strip():
+                        raise ConfigError(
+                            f"config key {raw_key!r} array item {idx} must be a non-empty string",
+                            key=raw_key,
+                            value=value,
+                            path=str(path),
+                        )
+                    items.append(entry)
+                parsed["quality_priority"] = validate_quality_priority(items)
+            else:
+                raw_qp = _require_str(value, key=raw_key, path=path, allow_empty=True)
+                parsed["quality_priority"] = validate_quality_priority(raw_qp)
+            continue
+
+        if key == "muxer":
+            raw_mux = _require_str(value, key=raw_key, path=path, allow_empty=False).strip().lower()
+            if raw_mux not in ("auto", "none"):
+                raise ConfigError(
+                    "config key 'muxer' must be 'auto' or 'none'",
+                    key=raw_key,
+                    value=value,
+                    path=str(path),
+                )
+            parsed["muxer"] = raw_mux
+            continue
+
+        if key == "subtitles":
+            raw_subtitles = _require_str(value, key=raw_key, path=path, allow_empty=False)
+            parsed["subtitles"] = validate_subtitles_mode(raw_subtitles)
+            continue
+
         if key == "video_quality":
             raw_vq = _require_str(value, key=raw_key, path=path, allow_empty=False)
             parsed["video_quality"] = validate_video_quality(raw_vq)
@@ -240,6 +306,17 @@ def _validate_section_entries(raw: dict[str, Any], *, path: Path, section: str) 
                     path=str(path),
                 )
             parsed["concurrency"] = validate_concurrency(value)
+            continue
+
+        if key == "song_concurrency":
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ConfigError(
+                    "config key 'song_concurrency' must be an integer",
+                    key=raw_key,
+                    value=value,
+                    path=str(path),
+                )
+            parsed["song_concurrency"] = validate_concurrency(value)
             continue
 
         if key == "source":
@@ -265,6 +342,43 @@ def _validate_section_entries(raw: dict[str, Any], *, path: Path, section: str) 
             parsed["name_template"] = validate_name_template(raw_tmpl)
             continue
 
+        if key == "playlist_name_template":
+            raw_pl_tmpl = _require_str(value, key=raw_key, path=path, allow_empty=False)
+            parsed["playlist_name_template"] = validate_name_template(raw_pl_tmpl)
+            continue
+
+        if key == "dir_template":
+            raw_dir_tmpl = _require_str(value, key=raw_key, path=path, allow_empty=False)
+            parsed["dir_template"] = validate_dir_template(raw_dir_tmpl)
+            continue
+
+        if key == "playlist_dir_template":
+            raw_pl_dir_tmpl = _require_str(value, key=raw_key, path=path, allow_empty=False)
+            parsed["playlist_dir_template"] = validate_dir_template(raw_pl_dir_tmpl)
+            continue
+
+        if key == "disc_dir_template":
+            raw_disc_tmpl = _require_str(value, key=raw_key, path=path, allow_empty=True)
+            parsed["disc_dir_template"] = validate_disc_dir_template(raw_disc_tmpl)
+            continue
+
+        if key in ("explicit_tag", "clean_tag", "apple_master_tag"):
+            raw_tag = _require_str(value, key=raw_key, path=path, allow_empty=True)
+            parsed[key] = validate_template_tag(raw_tag, option=raw_key)
+            continue
+
+        if key == "lyrics_format":
+            raw_fmt = _require_str(value, key=raw_key, path=path, allow_empty=False).strip().lower()
+            if raw_fmt not in ("plain", "lrc", "karaoke", "ttml"):
+                raise ConfigError(
+                    "config key 'lyrics_format' must be one of plain, lrc, karaoke, ttml",
+                    key=raw_key,
+                    value=value,
+                    path=str(path),
+                )
+            parsed["lyrics_format"] = raw_fmt
+            continue
+
         if key == "artwork_size":
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ConfigError(
@@ -274,6 +388,11 @@ def _validate_section_entries(raw: dict[str, Any], *, path: Path, section: str) 
                     path=str(path),
                 )
             parsed["artwork_size"] = value
+            continue
+
+        if key == "artwork_format":
+            raw_art_fmt = _require_str(value, key=raw_key, path=path, allow_empty=False)
+            parsed["artwork_format"] = validate_artwork_format(raw_art_fmt)
             continue
 
         if key == "timeout":

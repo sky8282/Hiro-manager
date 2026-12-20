@@ -92,8 +92,8 @@ SERVICE_ERROR_HINTS: dict[str, tuple[str, str]] = {
         'Check system clock synchronization (or stale CDN clock skew), run `hiro device verify` to inspect the store profile, or re-run `hiro login`.',
     ),
     '5113': (
-        'Subscription playback authorization refused',
-        'Verify that the account has an active subscription matching the target storefront, or re-run `hiro login` to refresh the session.',
+        'FairPlay subscription keybag/sbsync refresh refused',
+        'Verify that the store profile User-Agent carries (dt:66) matching sbsync/device state and that the account has an active subscription, then re-run `hiro login` to refresh the session.',
     ),
     '3077': (
         'Playback asset unavailable for this account or storefront',

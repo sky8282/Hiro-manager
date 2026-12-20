@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import shutil
 from pathlib import Path
 
 from .device_admin import (
@@ -36,7 +37,13 @@ def _device_new(args) -> int:
         cafile=args.cacert,
         insecure=args.insecure,
     )
-    profile = runtime.provision_device(args.username, start_url=args.start_url)
+    storefront = getattr(args, "storefront", None)
+    if storefront:
+        profile = runtime.provision_device(
+            args.username, start_url=args.start_url, storefront=storefront,
+        )
+    else:
+        profile = runtime.provision_device(args.username, start_url=args.start_url)
     payload = {
         "android_id": profile.android_id,
         "guid": profile.guid,
@@ -94,6 +101,18 @@ def _device_import(args) -> int:
     )
     return 0
 
+
+def _device_migrate_wrapper(args) -> int:
+    from .wrapper_migrate import migrate_wrapper
+    result = migrate_wrapper(args.directory, args.state, overwrite=args.overwrite)
+    for warning in result["warnings"]:
+        _log.warning(warning)
+    emit_action_output(
+        args, result,
+        "device migrate-wrapper: verified=yes | precheck=active (source=session) | subscriptionStatus=inferred",
+    )
+    return 0
+
 def _device_list(args) -> int:
     root = _resolve_target(args)
     devices = list_devices(root)
@@ -129,6 +148,19 @@ def _device_remove(args) -> int:
     )
     return 0
 
+def _device_restore_backup(args) -> int:
+    """Restore device.json from the newest device.json.bak-* backup in the device directory."""
+    directory = Path(_resolve_target(args)).expanduser()
+    device = directory / DEVICE_FILE
+    backups = sorted(directory.glob(DEVICE_FILE + ".bak-*"))
+    if not backups:
+        raise ConfigError(f"no {DEVICE_FILE} backup found under {directory}")
+    source = backups[-1]
+    shutil.copyfile(source, device)
+    payload = {"restored": str(device), "from": source.name, "state": str(directory)}
+    emit_action_output(args, payload, f"device restore-backup: restored {device} from {source.name}")
+    return 0
+
 def register_device_commands(
     subparsers,
     *,
@@ -143,6 +175,7 @@ def register_device_commands(
     device_new.add_argument("--username", required=True, help="Account username or email address.")
     device_new.add_argument("--state", default=state_default, help="Device state directory.")
     device_new.add_argument("--start-url", help="Override the provisioning start endpoint.")
+    device_new.add_argument("--storefront", help="Override storefront (defaults to account storefront or 143441-1,29).")
     device_new.add_argument("--proxy", help="HTTP/HTTPS proxy URL.")
     device_new.add_argument("--cacert", help="Custom CA certificate bundle path.")
     device_new.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")
@@ -165,6 +198,12 @@ def register_device_commands(
     device_import.add_argument("--cacert", help="Custom CA certificate bundle path.")
     device_import.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")
     device_import.set_defaults(func=_device_import)
+
+    device_migrate = device_sub.add_parser("migrate-wrapper", help="Migrate a complete wrapper data directory into Hiro state.")
+    device_migrate.add_argument("directory", help="Complete wrapper data directory.")
+    device_migrate.add_argument("--state", default=state_default, help="Target Hiro state directory.")
+    device_migrate.add_argument("--overwrite", action="store_true", help="Replace an existing target state directory.")
+    device_migrate.set_defaults(func=_device_migrate_wrapper)
 
     device_list = device_sub.add_parser("list", help="List device directories under a state root.")
     device_list.add_argument("directory", nargs="?", default=None, help="Optional state root directory.")
@@ -197,6 +236,14 @@ def register_device_commands(
     device_remove.add_argument("--state", default=state_default, help="Default device directory.")
     device_remove.add_argument("--yes", action="store_true", help="Confirm removal after backup.")
     device_remove.set_defaults(func=_device_remove)
+
+    device_restore = device_sub.add_parser(
+        "restore-backup",
+        help="Restore device.json from the newest device.json.bak-* backup.",
+    )
+    device_restore.add_argument("directory", nargs="?", default=None, help="Optional device directory.")
+    device_restore.add_argument("--state", default=state_default, help="Default device directory.")
+    device_restore.set_defaults(func=_device_restore_backup)
 
     device_slots = device_sub.add_parser(
         "slots",

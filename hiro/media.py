@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import struct
-from typing import Mapping, Protocol, runtime_checkable
+from typing import Iterable, Mapping, Protocol, runtime_checkable
 
 from .crypto import BLOCK, cbc_decrypt
 from .errors import MediaError
@@ -21,11 +21,12 @@ class Box:
     type: str
     start: int
     size: int
+    header_size: int = 8
 
     @property
     def payload_start(self) -> int:
-        """Return the byte offset immediately following the 8-byte box header."""
-        return self.start + 8
+        """Return the byte offset immediately following the box header (8 or 16 bytes)."""
+        return self.start + self.header_size
 
     @property
     def end(self) -> int:
@@ -50,7 +51,7 @@ def iter_boxes(data: bytes, start: int = 0, end: int | None = None):
             size = end - offset
         if size < header or offset + size > end:
             raise MediaError('malformed box', box=box_type, offset=offset, size=size)
-        yield Box(type=box_type, start=offset, size=size)
+        yield Box(type=box_type, start=offset, size=size, header_size=header)
         offset += size
 
 
@@ -69,21 +70,60 @@ def find_path(data: bytes, path: list) -> list:
     return current
 
 
+def _boxes_fill_exactly(data: bytes, start: int, end: int) -> bool:
+    """Return True when ``data[start:end]`` is a non-empty run of complete boxes.
+
+    A zero box size (``size == 0``) means "extends to the end of the enclosing
+    box" and would let fixed-field bytes masquerade as one giant child box, so it
+    is rejected here: sample-entry child boxes always carry explicit sizes.
+    """
+    if start + 8 > end:
+        return False
+    offset = start
+    count = 0
+    while offset + 8 <= end:
+        size = int.from_bytes(data[offset:offset + 4], 'big')
+        header = 8
+        if size == 1:
+            if offset + 16 > end:
+                return False
+            size = int.from_bytes(data[offset + 8:offset + 16], 'big')
+            header = 16
+        elif size == 0:
+            return False
+        if size < header or offset + size > end:
+            return False
+        box_type = data[offset + 4:offset + 8]
+        if not all(0x20 <= byte <= 0x7E for byte in box_type):
+            return False
+        count += 1
+        offset += size
+    return offset == end and count > 0
+
+
 def _sample_entry_child_start(data: bytes, box_type: str, payload: int, end: int) -> int:
-    # ISO/IEC 14496-12 puts 28 fixed bytes on AudioSampleEntry and 78 on
-    # VisualSampleEntry; synthetic unit-test fixtures use 8 fixed bytes.
-    preferred = 78 if box_type in ('encv', 'avc1') else 28
-    for skip in (preferred, 8):
+    # AudioSampleEntry has a 28-byte fixed header for version 0, 44 bytes for
+    # version 1 (4 x u32 packet/frame fields) and 64 bytes for version 2;
+    # VisualSampleEntry has 78. Synthetic unit-test fixtures use an 8-byte
+    # header. Pick the first candidate whose child boxes tile exactly to ``end``.
+    candidates: tuple[int, ...]
+    if box_type in ('encv', 'avc1'):
+        candidates = (78, 8)
+    else:
+        candidates = (28, 44, 64, 8)
+    for skip in candidates:
         pos = payload + skip
         if pos + 8 > end:
             continue
-        try:
-            boxes = list(iter_boxes(data, pos, end))
-        except MediaError:
-            continue
-        if boxes and boxes[-1].end == end:
+        if _boxes_fill_exactly(data, pos, end):
             return pos
-    return payload + preferred
+    # Robust fallback: scan forward from the shortest plausible header for the
+    # first offset whose remainder parses as a complete box run. This covers
+    # non-standard headers such as QuickTime SoundDescription variations.
+    for pos in range(payload + 8, end - 7):
+        if _boxes_fill_exactly(data, pos, end):
+            return pos
+    return payload + (78 if box_type in ('encv', 'avc1') else 28)
 
 
 def _decode_tenc_payload(payload: bytes) -> dict:
@@ -153,9 +193,34 @@ def decrypt_subsamples(sample: bytes, iv: bytes, key: bytes, subsamples, crypt_b
     if len(iv) not in (8, 16):
         raise MediaError('sample IV must be 8 or 16 bytes', length=len(iv))
     full_iv = iv + b'\x00' * (BLOCK - len(iv)) if len(iv) == 8 else iv
-    out = bytearray()
     if not subsamples:
         subsamples = ((0, len(sample)),)
+    if crypt_blocks == 0 and skip_blocks == 0 and len(subsamples) > 1:
+        # Unpatterned CBCS: ``senc`` subsample ranges may split a 16-byte CBC
+        # block across boundaries. Compact every encrypted region into one
+        # continuous stream, decrypt it as a single CBC chain, then scatter the
+        # same-length result back so all clear regions stay byte-identical.
+        encrypted = bytearray()
+        positions: list[tuple[int, int]] = []
+        cursor = 0
+        for clear_bytes, encrypted_bytes in subsamples:
+            cursor += clear_bytes
+            start = cursor
+            cursor += encrypted_bytes
+            if cursor > len(sample):
+                raise MediaError('subsample range exceeds sample', offset=cursor, length=len(sample))
+            encrypted += sample[start:cursor]
+            positions.append((start, encrypted_bytes))
+        aligned = len(encrypted) // BLOCK * BLOCK
+        if aligned:
+            encrypted[:aligned] = cbc_decrypt(key, full_iv, bytes(encrypted[:aligned]))
+        out = bytearray(sample)
+        offset = 0
+        for start, size in positions:
+            out[start:start + size] = encrypted[offset:offset + size]
+            offset += size
+        return bytes(out)
+    out = bytearray()
     cursor = 0
     for clear_bytes, encrypted_bytes in subsamples:
         out += sample[cursor:cursor + clear_bytes]
@@ -314,46 +379,73 @@ def _senc_ivs(moof: bytes, senc: Box, *, iv_size: int = 16) -> list:
 
 
 SAMPLE_ENTRY_ALIAS = {'enca': 'mp4a', 'encv': 'avc1', 'encs': 'mp4a', 'drms': 'mp4a', 'drmi': 'avc1'}
+_STRIP_DROP_BOXES = frozenset({'sinf', 'pssh'})
+_STRIP_ENCRYPTION_GROUPS = frozenset({b'seig', b'seam'})
+_STRIP_RECURSIVE_CONTAINERS = frozenset({
+    'moov', 'trak', 'mdia', 'minf', 'stbl', 'mvex', 'edts', 'dinf', 'wave',
+})
 
 
 def strip_protection(init: bytes) -> bytes:
-    """Rewrite encrypted sample entries and ``sinf`` boxes in an init segment to clear equivalents."""
-    # A decrypted track must stop advertising encryption: a demuxer that still sees
-    # enca/encv plus sinf treats the plaintext samples as ciphertext. Box types are
-    # four bytes wide, so they are renamed in place and every offset stays valid.
-    data = bytearray(init)
-    _relabel(data, 0, len(data))
-    return bytes(data)
+    """Rewrite encrypted sample entries and strip ``sinf``/``pssh``/encryption sample groups."""
+    # A decrypted track must stop advertising encryption: remove sinf/pssh and
+    # encryption sbgp/sgpd (seig/seam) boxes instead of relabelling sinf to
+    # free inside sample entries (leaving trailing free boxes inside an alac
+    # sample entry breaks extradata extraction in strict MP4 splitters).
+    raw = bytes(init)
+    return _strip_boxes(raw, 0, len(raw))
 
 
-def _relabel(data: bytearray, start: int, end: int) -> None:
+def _is_encryption_sample_group(data: bytes, box: Box) -> bool:
+    if box.type not in ('sbgp', 'sgpd'):
+        return False
+    if box.end - box.payload_start < 8:
+        return False
+    return data[box.payload_start + 4:box.payload_start + 8] in _STRIP_ENCRYPTION_GROUPS
+
+
+def _strip_boxes(data: bytes, start: int, end: int) -> bytes:
+    parts: list[bytes] = []
     offset = start
     while offset + 8 <= end:
         size = int.from_bytes(data[offset:offset + 4], 'big')
         header = 8
         if size == 1:
             if offset + 16 > end:
-                return
+                parts.append(data[offset:end])
+                break
             size = int.from_bytes(data[offset + 8:offset + 16], 'big')
             header = 16
         elif size == 0:
             size = end - offset
         if size < header or offset + size > end:
-            return
+            parts.append(data[offset:end])
+            break
+        box_end = offset + size
         box_type = data[offset + 4:offset + 8].decode('latin-1')
         payload = offset + header
+        box = Box(type=box_type, start=offset, size=size, header_size=header)
+        if box_type in _STRIP_DROP_BOXES or _is_encryption_sample_group(data, box):
+            offset = box_end
+            continue
         if box_type in SAMPLE_ENTRY_ALIAS:
-            child_start = _sample_entry_child_start(bytes(data), box_type, payload, offset + size)
-            original = _frma(bytes(data), child_start, offset + size)
+            child_start = _sample_entry_child_start(data, box_type, payload, box_end)
+            original = _frma(data, child_start, box_end)
             name = (original or SAMPLE_ENTRY_ALIAS[box_type])[:4]
-            data[offset + 4:offset + 8] = name.encode('latin-1')
-            _relabel(data, child_start, offset + size)
-        elif box_type == 'sinf':
-            data[offset + 4:offset + 8] = b'free'
-        elif box_type in CONTAINERS:
-            child = payload + 8 if box_type == 'stsd' else payload
-            _relabel(data, child, offset + size)
-        offset += size
+            fixed_header = data[payload:child_start]
+            children = _strip_boxes(data, child_start, box_end)
+            parts.append(_pack_box(name.encode('latin-1'), fixed_header + children))
+        elif box_type == 'stsd' and payload + 8 <= box_end:
+            prefix = data[payload:payload + 8]
+            children = _strip_boxes(data, payload + 8, box_end)
+            parts.append(_pack_box(b'stsd', prefix + children))
+        elif box_type in _STRIP_RECURSIVE_CONTAINERS:
+            children = _strip_boxes(data, payload, box_end)
+            parts.append(_pack_box(box_type.encode('latin-1'), children))
+        else:
+            parts.append(data[offset:box_end])
+        offset = box_end
+    return b''.join(parts)
 
 
 def _frma(data: bytes, start: int, end: int) -> str:
@@ -394,6 +486,31 @@ class TrackMetadata:
     lyrics: str = ''
     artwork: bytes | None = None
     artwork_mime: str = ''
+    sort_title: str = ''
+    sort_artist: str = ''
+    sort_album: str = ''
+    sort_album_artist: str = ''
+    sort_composer: str = ''
+    copyright: str = ''
+    publisher: str = ''
+    purchase_date: str = ''
+    track_title: str = ''
+    comment: str = ''
+    performer: str = ''
+    release_time: str = ''
+    upc: str = ''
+    isrc: str = ''
+    artists: tuple[str, ...] = ()
+    album_artists: tuple[str, ...] = ()
+    compilation: bool = False
+    rating: int = 0
+    catalog_id: int = 0
+    playlist_id: int = 0
+    artist_id: int = 0
+    composer_id: int = 0
+    genre_id: int = 0
+    storefront_id: int = 0
+    alac_broken: str = ''
 
     def is_empty(self) -> bool:
         """Return ``True`` if no metadata tags or cover artwork are populated."""
@@ -410,6 +527,31 @@ class TrackMetadata:
             self.composer,
             self.lyrics,
             self.artwork,
+            self.sort_title,
+            self.sort_artist,
+            self.sort_album,
+            self.sort_album_artist,
+            self.sort_composer,
+            self.copyright,
+            self.publisher,
+            self.purchase_date,
+            self.track_title,
+            self.comment,
+            self.performer,
+            self.release_time,
+            self.upc,
+            self.isrc,
+            self.artists,
+            self.album_artists,
+            self.compilation,
+            self.rating,
+            self.catalog_id,
+            self.playlist_id,
+            self.artist_id,
+            self.composer_id,
+            self.genre_id,
+            self.storefront_id,
+            self.alac_broken,
         ))
 
 
@@ -464,6 +606,56 @@ def _build_data_atom(data_type: int, value: bytes) -> bytes:
     return _pack_box(b'data', payload)
 
 
+DATA_TYPE_UTF8 = 1
+DATA_TYPE_INT = 21
+FREE_FORM_MEAN = 'com.apple.iTunes'
+MP4_ALAC_BROKEN_KEY = 'AlacBroken'
+_MP4_INT32_MAX = 0x7FFFFFFF
+_MP4_INT64_MAX = 0x7FFFFFFFFFFFFFFF
+
+
+def _build_freeform_atom(name: str, value: str, *, mean: str = FREE_FORM_MEAN) -> bytes:
+    """Build a ``----`` freeform atom (mean/name/data) carrying a text value."""
+    return _build_freeform_multi_atom(name, (value,), mean=mean)
+
+
+def _build_freeform_multi_atom(
+    name: str,
+    values: tuple[str, ...] | list[str],
+    *,
+    mean: str = FREE_FORM_MEAN,
+) -> bytes:
+    """Build a ``----`` freeform atom (mean/name/data...) carrying one or more UTF-8 values."""
+    mean_box = _pack_box(b'mean', b'\x00\x00\x00\x00' + mean.encode('utf-8'))
+    label = _pack_box(b'name', b'\x00\x00\x00\x00' + name.encode('utf-8'))
+    data_boxes = b''.join(_build_data_atom(DATA_TYPE_UTF8, v.encode('utf-8')) for v in values)
+    return _pack_box(b'----', mean_box + label + data_boxes)
+
+
+def _build_integer_atom(value: int, minimum_bytes: int = 4) -> bytes:
+    """Build a big-endian signed integer ``data`` atom, widening past i32::MAX.
+
+    Catalog IDs (``cnID``/``atID``) of newer entries exceed the 32-bit range the
+    original tag writer assumed, so values above ``2**31 - 1`` are stored as
+    8-byte big-endian integers instead of being truncated or rejected.
+    """
+    if value < 0:
+        raise MediaError('MP4 integer atom must be non-negative', value=value)
+    if value > _MP4_INT64_MAX:
+        raise MediaError('MP4 integer atom exceeds 8-byte signed limit', value=value)
+    width = max(4, int(minimum_bytes))
+    if value > _MP4_INT32_MAX:
+        width = max(width, 8)
+    return _build_data_atom(DATA_TYPE_INT, value.to_bytes(width, 'big'))
+
+
+def _build_byte_atom(value: int) -> bytes:
+    """Build a single-byte integer ``data`` atom (advisory rating, media kind)."""
+    if not 0 <= value <= 0xFF:
+        raise MediaError('MP4 byte atom exceeds limit', value=value)
+    return _build_data_atom(DATA_TYPE_INT, bytes((value,)))
+
+
 def build_ilst_box(metadata: TrackMetadata) -> bytes:
     """Build an iTunes-compatible MP4 ilst box from TrackMetadata."""
     items: list[bytes] = []
@@ -477,6 +669,16 @@ def build_ilst_box(metadata: TrackMetadata) -> bytes:
         (b'\xa9gen', metadata.genre),
         (b'\xa9wrt', metadata.composer),
         (b'\xa9lyr', metadata.lyrics),
+        (b'sonm', metadata.sort_title),
+        (b'soar', metadata.sort_artist),
+        (b'soal', metadata.sort_album),
+        (b'soaa', metadata.sort_album_artist),
+        (b'soco', metadata.sort_composer),
+        (b'cprt', metadata.copyright),
+        (b'\xa9pub', metadata.publisher),
+        (b'purd', metadata.purchase_date),
+        (b'\xa9trk', metadata.track_title),
+        (b'\xa9cmt', metadata.comment),
     )
     for atom, raw_value in text_fields:
         text = (raw_value or '').strip() if atom != b'\xa9lyr' else (raw_value or '').strip('\r\n')
@@ -498,11 +700,48 @@ def build_ilst_box(metadata: TrackMetadata) -> bytes:
         if img_type is not None:
             items.append(_pack_box(b'covr', _build_data_atom(img_type, bytes(metadata.artwork))))
 
+    integer_fields = (
+        (b'cnID', metadata.catalog_id, 4),
+        (b'plID', metadata.playlist_id, 8),
+        (b'atID', metadata.artist_id, 4),
+        (b'cmID', metadata.composer_id, 4),
+        (b'geID', metadata.genre_id, 4),
+        (b'sfID', metadata.storefront_id, 4),
+    )
+    for atom, number, minimum in integer_fields:
+        if number:
+            items.append(_pack_box(atom, _build_integer_atom(int(number), minimum)))
+
+    if metadata.rating:
+        items.append(_pack_box(b'rtng', _build_byte_atom(int(metadata.rating))))
+
+    if metadata.compilation:
+        items.append(_pack_box(b'cpil', _build_byte_atom(1)))
+
+    for freeform_name, freeform_value in (
+        ('PERFORMER', metadata.performer),
+        ('RELEASETIME', metadata.release_time),
+        ('ISRC', metadata.isrc),
+        ('LABEL', metadata.publisher),
+        ('UPC', metadata.upc),
+        (MP4_ALAC_BROKEN_KEY, metadata.alac_broken),
+    ):
+        freeform_text = (freeform_value or '').strip()
+        if freeform_text:
+            items.append(_build_freeform_atom(freeform_name, freeform_text))
+
+    for multi_name, raw_values in (
+        ('ARTISTS', metadata.artists),
+        ('ALBUMARTISTS', metadata.album_artists),
+    ):
+        clean_values = [str(v).strip() for v in (raw_values or ()) if str(v).strip()]
+        if len(clean_values) > 1:
+            items.append(_build_freeform_multi_atom(multi_name, clean_values))
+
     return _pack_box(b'ilst', b''.join(items))
 
 
-def build_meta_box(metadata: TrackMetadata) -> bytes:
-    """Build a QuickTime/MP4 meta FullBox containing hdlr(mdir/appl) + ilst."""
+def _build_meta_hdlr_box() -> bytes:
     hdlr_payload = (
         b'\x00\x00\x00\x00'
         + b'\x00\x00\x00\x00'
@@ -511,20 +750,341 @@ def build_meta_box(metadata: TrackMetadata) -> bytes:
         + b'\x00\x00\x00\x00\x00\x00\x00\x00'
         + b'\x00'
     )
-    hdlr = _pack_box(b'hdlr', hdlr_payload)
+    return _pack_box(b'hdlr', hdlr_payload)
+
+
+def build_meta_box(metadata: TrackMetadata, padding: int = 0) -> bytes:
+    """Build a QuickTime/MP4 meta FullBox containing hdlr(mdir/appl) + ilst.
+
+    ``padding`` >= 8 appends a ``free`` box of that total size right after
+    ``ilst``: where iTunes keeps its tag padding and TagLib / Mutagen look for
+    it, so they can grow the tags in place without moving ``mdat``.
+    """
+    hdlr = _build_meta_hdlr_box()
     ilst = build_ilst_box(metadata)
-    return _pack_box(b'meta', b'\x00\x00\x00\x00' + hdlr + ilst)
+    free = _pack_box(b'free', bytes(padding - 8)) if padding >= 8 else b''
+    return _pack_box(b'meta', b'\x00\x00\x00\x00' + hdlr + ilst + free)
 
 
-def upsert_moov_metadata(moov_bytes: bytes, metadata: TrackMetadata) -> bytes:
-    """Insert or replace udta/meta/ilst inside a moov box."""
+def _parse_freeform_atom(
+    data: bytes | bytearray | memoryview,
+    payload_start: int,
+    end: int,
+) -> tuple[str, str, list[str]]:
+    mean = ''
+    name = ''
+    values: list[str] = []
+    for box_type, _start, child_payload, child_end in _iter_raw_boxes(data, payload_start, end):
+        body = bytes(data[child_payload:child_end])
+        if box_type == b'mean' and len(body) >= 4:
+            mean = body[4:].decode('utf-8', 'replace')
+        elif box_type == b'name' and len(body) >= 4:
+            name = body[4:].decode('utf-8', 'replace')
+        elif box_type == b'data' and len(body) >= 8:
+            data_type = int.from_bytes(body[:4], 'big')
+            if data_type in (0, DATA_TYPE_UTF8):
+                try:
+                    values.append(body[8:].decode('utf-8'))
+                except UnicodeDecodeError:
+                    pass
+    return mean, name, values
+
+
+def _meta_children_span(
+    data: bytes,
+    payload_start: int,
+    end: int,
+) -> tuple[bytes, int]:
+    if end - payload_start >= 4 and _boxes_fill_exactly(data, payload_start + 4, end):
+        return bytes(data[payload_start:payload_start + 4]), payload_start + 4
+    if _boxes_fill_exactly(data, payload_start, end):
+        return b'\x00\x00\x00\x00', payload_start
+    raise MediaError('malformed meta box in moov/udta')
+
+
+def _upsert_ilst_freeform_box(
+    ilst_bytes: bytes,
+    name: str,
+    value: str,
+    *,
+    mean: str = FREE_FORM_MEAN,
+) -> bytes:
+    top = list(_iter_raw_boxes(ilst_bytes))
+    if len(top) != 1 or top[0][0] != b'ilst':
+        raise MediaError('expected a single ilst box')
+    _, _, payload_start, end = top[0]
+    new_atom = _build_freeform_atom(name, value, mean=mean)
+    target_lower = name.lower()
+    items: list[bytes] = []
+    replaced = False
+    for child_type, c_start, c_payload, c_end in _iter_raw_boxes(ilst_bytes, payload_start, end):
+        if child_type == b'----':
+            try:
+                parsed_mean, parsed_name, _vals = _parse_freeform_atom(ilst_bytes, c_payload, c_end)
+            except MediaError:
+                items.append(ilst_bytes[c_start:c_end])
+                continue
+            if parsed_mean == mean and parsed_name.lower() == target_lower:
+                if not replaced:
+                    items.append(new_atom)
+                    replaced = True
+                continue
+        items.append(ilst_bytes[c_start:c_end])
+    if not replaced:
+        items.append(new_atom)
+    return _pack_box(b'ilst', b''.join(items))
+
+
+def _upsert_meta_freeform_box(
+    meta_bytes: bytes,
+    name: str,
+    value: str,
+    *,
+    mean: str = FREE_FORM_MEAN,
+) -> bytes:
+    top = list(_iter_raw_boxes(meta_bytes))
+    if len(top) != 1 or top[0][0] != b'meta':
+        raise MediaError('expected a single meta box')
+    _, _, payload_start, end = top[0]
+    version_flags, child_start = _meta_children_span(meta_bytes, payload_start, end)
+    raw_children = [
+        (c_type, meta_bytes[c_start:c_end])
+        for c_type, c_start, _c_payload, c_end in _iter_raw_boxes(meta_bytes, child_start, end)
+    ]
+
+    ilst_idx = next((idx for idx, (c_type, _raw) in enumerate(raw_children) if c_type == b'ilst'), None)
+    if ilst_idx is not None:
+        updated_ilst = _upsert_ilst_freeform_box(raw_children[ilst_idx][1], name, value, mean=mean)
+        children = list(raw_children)
+        children[ilst_idx] = (b'ilst', updated_ilst)
+    else:
+        new_ilst = _pack_box(b'ilst', _build_freeform_atom(name, value, mean=mean))
+        children = list(raw_children)
+        if not any(c_type == b'hdlr' for c_type, _raw in children):
+            children.insert(0, (b'hdlr', _build_meta_hdlr_box()))
+        insert_at = len(children)
+        while insert_at > 0 and children[insert_at - 1][0] in (b'free', b'skip'):
+            insert_at -= 1
+        children.insert(insert_at, (b'ilst', new_ilst))
+        ilst_idx = insert_at
+
+    # Absorb any size delta into existing free/skip padding (preferring the slot
+    # immediately after ilst where iTunes/TagLib/Mutagen expect tag padding) so
+    # moov keeps its exact byte length and mdat never shifts.
+    pad_start = ilst_idx + 1
+    pad_end = pad_start
+    while pad_end < len(children) and children[pad_end][0] in (b'free', b'skip'):
+        pad_end += 1
+    if pad_end == pad_start:
+        tail_start = len(children)
+        while tail_start > 0 and children[tail_start - 1][0] in (b'free', b'skip'):
+            tail_start -= 1
+        if tail_start < len(children):
+            pad_start, pad_end = tail_start, len(children)
+
+    if pad_end > pad_start:
+        before = b''.join(raw for _t, raw in children[:pad_start])
+        after = b''.join(raw for _t, raw in children[pad_end:])
+        base_meta = _pack_box(b'meta', version_flags + before + after)
+        slack = len(meta_bytes) - len(base_meta)
+        if slack == 0:
+            return base_meta
+        if slack >= 8:
+            free_box = _pack_box(b'free', bytes(slack - 8))
+            return _pack_box(b'meta', version_flags + before + free_box + after)
+        return base_meta
+
+    return _pack_box(b'meta', version_flags + b''.join(raw for _t, raw in children))
+
+
+def _split_udta_children(
+    moov_bytes: bytes,
+    payload_start: int,
+    end: int,
+) -> tuple[list[tuple[bytes, int, int, int]], bytes]:
+    parse_end = end
+    terminator = b''
+    if (
+        end - payload_start >= 4
+        and moov_bytes[end - 4:end] == b'\x00\x00\x00\x00'
+        and not _boxes_fill_exactly(moov_bytes, payload_start, end)
+        and _boxes_fill_exactly(moov_bytes, payload_start, end - 4)
+    ):
+        parse_end = end - 4
+        terminator = b'\x00\x00\x00\x00'
+    boxes = list(_iter_raw_boxes(moov_bytes, payload_start, parse_end))
+    if parse_end > payload_start and (not boxes or boxes[-1][3] != parse_end):
+        raise MediaError('malformed udta box in moov')
+    return boxes, terminator
+
+
+def upsert_moov_freeform_tag(
+    moov_bytes: bytes,
+    name: str,
+    value: str,
+    *,
+    mean: str = FREE_FORM_MEAN,
+) -> bytes:
+    """Insert or update a single ``----`` freeform tag in ``moov/udta/meta/ilst``.
+
+    Preserves all unrelated atoms in ``ilst``, all non-``meta`` boxes in ``udta``
+    (such as ``swre``), and absorbs size changes into existing ``meta/free``
+    padding when possible so ``moov`` keeps its exact byte length.
+    """
+    clean_name = (name or '').strip()
+    clean_value = (value or '').strip()
+    if not clean_name or not clean_value:
+        return moov_bytes
+    top = list(_iter_raw_boxes(moov_bytes))
+    if len(top) != 1 or top[0][0] != b'moov':
+        raise MediaError('expected a single moov box')
+    _, _, payload_start, end = top[0]
+    fresh_meta = _pack_box(
+        b'meta',
+        b'\x00\x00\x00\x00'
+        + _build_meta_hdlr_box()
+        + _pack_box(b'ilst', _build_freeform_atom(clean_name, clean_value, mean=mean)),
+    )
+    moov_children = list(_iter_raw_boxes(moov_bytes, payload_start, end))
+
+    # Inspect all udta boxes first: prefer updating udta box(es) that already
+    # carry a meta box so multi-udta files (e.g. udta(swre) + udta(meta)) never
+    # split tags across two udta boxes and make Hiro / FFprobe / Mutagen disagree.
+    udta_parsed: dict[int, tuple[list[tuple[bytes, int, int, int]], bytes, bool]] = {}
+    udta_with_meta: list[int] = []
+    first_udta_idx: int | None = None
+    for idx, (child_type, _c_start, c_payload, c_end) in enumerate(moov_children):
+        if child_type != b'udta':
+            continue
+        if first_udta_idx is None:
+            first_udta_idx = idx
+        u_boxes, u_term = _split_udta_children(moov_bytes, c_payload, c_end)
+        has_meta = any(u_type == b'meta' for u_type, _s, _p, _e in u_boxes)
+        udta_parsed[idx] = (u_boxes, u_term, has_meta)
+        if has_meta:
+            udta_with_meta.append(idx)
+
+    target_udtas = set(udta_with_meta) if udta_with_meta else (
+        {first_udta_idx} if first_udta_idx is not None else set()
+    )
+
+    children: list[bytes] = []
+    for idx, (child_type, c_start, _c_payload, c_end) in enumerate(moov_children):
+        if idx in target_udtas:
+            u_boxes, u_term, _has_meta = udta_parsed[idx]
+            udta_children: list[bytes] = []
+            found_meta = False
+            for u_type, u_start, _u_payload, u_end in u_boxes:
+                if u_type == b'meta' and not found_meta:
+                    found_meta = True
+                    udta_children.append(
+                        _upsert_meta_freeform_box(
+                            moov_bytes[u_start:u_end], clean_name, clean_value, mean=mean,
+                        )
+                    )
+                else:
+                    udta_children.append(moov_bytes[u_start:u_end])
+            if not found_meta:
+                udta_children.append(fresh_meta)
+            if u_term:
+                udta_children.append(u_term)
+            children.append(_pack_box(b'udta', b''.join(udta_children)))
+        else:
+            children.append(moov_bytes[c_start:c_end])
+    if not target_udtas:
+        children.append(_pack_box(b'udta', fresh_meta))
+    return _pack_box(b'moov', b''.join(children))
+
+
+def read_moov_freeform_tag(
+    moov_bytes: bytes,
+    name: str,
+    *,
+    mean: str = FREE_FORM_MEAN,
+) -> str | None:
+    """Read a single ``----`` freeform UTF-8 tag from a ``moov`` box, or ``None`` if absent."""
+    clean_name = (name or '').strip()
+    if not clean_name:
+        return None
+    top = list(_iter_raw_boxes(moov_bytes))
+    if len(top) != 1 or top[0][0] != b'moov':
+        return None
+    _, _, payload_start, end = top[0]
+    target_lower = clean_name.lower()
+    fallback: str | None = None
+    for child_type, _c_start, c_payload, c_end in _iter_raw_boxes(moov_bytes, payload_start, end):
+        if child_type != b'udta':
+            continue
+        try:
+            udta_boxes = list(_iter_raw_boxes(moov_bytes, c_payload, c_end))
+        except MediaError:
+            continue
+        for u_type, _u_start, u_payload, u_end in udta_boxes:
+            if u_type != b'meta':
+                continue
+            try:
+                _vf, m_start = _meta_children_span(moov_bytes, u_payload, u_end)
+                meta_boxes = list(_iter_raw_boxes(moov_bytes, m_start, u_end))
+            except MediaError:
+                continue
+            for m_type, _m_start, m_payload, m_end in meta_boxes:
+                if m_type != b'ilst':
+                    continue
+                try:
+                    ilst_boxes = list(_iter_raw_boxes(moov_bytes, m_payload, m_end))
+                except MediaError:
+                    continue
+                for i_type, _i_start, i_payload, i_end in ilst_boxes:
+                    if i_type != b'----':
+                        continue
+                    try:
+                        parsed_mean, parsed_name, values = _parse_freeform_atom(
+                            moov_bytes, i_payload, i_end,
+                        )
+                    except MediaError:
+                        continue
+                    if parsed_mean != mean or not values:
+                        continue
+                    if parsed_name == clean_name:
+                        return values[0]
+                    if parsed_name.lower() == target_lower and fallback is None:
+                        fallback = values[0]
+    return fallback
+
+
+def read_mp4_freeform_tag(
+    source: bytes | bytearray | Path | str,
+    name: str,
+    *,
+    mean: str = FREE_FORM_MEAN,
+) -> str | None:
+    """Read a single ``----`` freeform UTF-8 tag from an MP4/M4A buffer or file without loading ``mdat``."""
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        for box_type, start, _payload, end in _iter_raw_boxes(source):
+            if box_type == b'moov':
+                return read_moov_freeform_tag(bytes(source[start:end]), name, mean=mean)
+        return None
+    path = Path(source)
+    for box_type, start, size in list_top_level_boxes(path):
+        if box_type == 'moov':
+            if size > 64 * 1024 * 1024:
+                raise MediaError('moov box is too large to read with bounded memory', size=size)
+            with path.open('rb') as handle:
+                handle.seek(start)
+                moov_bytes = handle.read(size)
+            return read_moov_freeform_tag(moov_bytes, name, mean=mean)
+    return None
+
+
+def upsert_moov_metadata(moov_bytes: bytes, metadata: TrackMetadata, padding: int = 0) -> bytes:
+    """Insert or replace udta/meta/ilst inside a moov box (``padding``: see build_meta_box)."""
     if metadata.is_empty():
         return moov_bytes
     top = list(_iter_raw_boxes(moov_bytes))
     if len(top) != 1 or top[0][0] != b'moov':
         raise MediaError('expected a single moov box')
     _, _, payload_start, end = top[0]
-    meta_box = build_meta_box(metadata)
+    meta_box = build_meta_box(metadata, padding)
     children: list[bytes] = []
     found_udta = False
     for child_type, c_start, c_payload, c_end in _iter_raw_boxes(moov_bytes, payload_start, end):
@@ -859,27 +1419,105 @@ def decrypt_classic_video_samples(buf: bytearray, samples: list[tuple[int, int]]
     return decrypted
 
 
-def patch_classic_codec_boxes(buf: bytearray) -> dict[str, int]:
-    """Patch Classic encrypted codec sample entries (``drms``/``drmi``) and ``sinf`` boxes inside ``moov``."""
+def _classic_sample_entry_children(
+    buf: bytearray, handler: bytes, entry_payload: int, entry_end: int,
+) -> list[tuple[bytes, int, int, int]]:
+    """Locate child boxes inside a Classic ``stsd`` sample entry cleanly."""
+    candidates: list[int] = []
+    if handler == b'vide':
+        candidates.extend((entry_payload + 78, entry_payload + 8))
+    elif handler == b'soun':
+        if entry_payload + 28 <= entry_end:
+            version = struct.unpack_from('>H', buf, entry_payload + 8)[0]
+            if version == 0:
+                candidates.append(entry_payload + 28)
+            elif version == 1:
+                candidates.append(entry_payload + 44)
+            elif version == 2:
+                candidates.append(entry_payload + 64)
+        candidates.append(entry_payload + 8)
+    else:
+        candidates.append(entry_payload + 8)
+
+    for child_start in candidates:
+        if child_start > entry_end:
+            continue
+        boxes: list[tuple[bytes, int, int, int]] = []
+        pos = child_start
+        valid = True
+        while pos < entry_end:
+            if pos + 8 > entry_end:
+                valid = False
+                break
+            b_size = int.from_bytes(buf[pos : pos + 4], 'big')
+            b_type = bytes(buf[pos + 4 : pos + 8])
+            if b_size == 1:
+                if pos + 16 > entry_end:
+                    valid = False
+                    break
+                b_size = int.from_bytes(buf[pos + 8 : pos + 16], 'big')
+                hdr = 16
+            elif b_size == 0:
+                b_size = entry_end - pos
+                hdr = 8
+            else:
+                hdr = 8
+            if b_size < hdr or pos + b_size > entry_end:
+                valid = False
+                break
+            if not all(0x20 <= ch <= 0x7E for ch in b_type):
+                valid = False
+                break
+            boxes.append((b_type, pos, pos + hdr, pos + b_size))
+            pos += b_size
+        if valid and pos == entry_end and boxes:
+            return boxes
+    return []
+
+
+def patch_classic_codec_boxes(
+    buf: bytearray,
+    *,
+    handlers: Iterable[bytes] | None = None,
+) -> dict[str, int]:
+    """Patch Classic encrypted codec sample entries (``drms``/``drmi``/``p608``) and ``sinf`` boxes inside ``moov/trak/.../stsd``.
+
+    When ``handlers`` is given, only tracks whose ``hdlr`` matches one of those
+    4CCs are patched, leaving undecrypted tracks and non-sample-entry boxes untouched.
+    """
     counts = {'mp4a': 0, 'avc1': 0, 'free': 0}
     moov = _find_raw_box(buf, 0, len(buf), b'moov')
     if moov is None:
         return counts
-    moov_end = moov[2]
-    replacements = ((b'drms', b'mp4a'), (b'drmi', b'avc1'), (b'sinf', b'free'))
-    for old_tag, new_tag in replacements:
-        key_name = new_tag.decode('ascii')
-        start = moov[1]
-        while start < moov_end:
-            idx = buf.find(old_tag, start, moov_end)
-            if idx < 4:
+    allowed = set(handlers) if handlers is not None else None
+    entry_map = {b'drms': b'mp4a', b'drmi': b'avc1', b'p608': b'c608'}
+    for b_type, _s, b_payload, b_end in _iter_raw_boxes(buf, moov[1], moov[2]):
+        if b_type != b'trak':
+            continue
+        info = _classic_track_stbl(buf, b_payload, b_end)
+        if info is None:
+            continue
+        handler, stbl = info
+        if allowed is not None and handler not in allowed:
+            continue
+        stsd = _find_raw_box(buf, stbl[1], stbl[2], b'stsd')
+        if stsd is None or stsd[1] + 8 > stsd[2]:
+            continue
+        entry_count = struct.unpack_from('>I', buf, stsd[1] + 4)[0]
+        seen_entries = 0
+        for e_type, e_start, e_payload, e_end in _iter_raw_boxes(buf, stsd[1] + 8, stsd[2]):
+            if seen_entries >= entry_count:
                 break
-            start = idx + 4
-            box_size = int.from_bytes(buf[idx - 4 : idx], 'big')
-            if box_size < 8 or idx - 4 + box_size > moov_end:
-                continue
-            buf[idx : idx + 4] = new_tag
-            counts[key_name] += 1
+            seen_entries += 1
+            new_tag = entry_map.get(e_type)
+            if new_tag is not None:
+                buf[e_start + 4 : e_start + 8] = new_tag
+                key_name = new_tag.decode('ascii')
+                counts[key_name] = counts.get(key_name, 0) + 1
+            for c_type, c_start, _cp, _ce in _classic_sample_entry_children(buf, handler, e_payload, e_end):
+                if c_type == b'sinf':
+                    buf[c_start + 4 : c_start + 8] = b'free'
+                    counts['free'] += 1
     return counts
 
 
@@ -899,6 +1537,7 @@ def decrypt_classic_mp4(
     buf = bytearray(data)
     present_handlers = set(list_classic_track_handlers(buf))
     tracks_decrypted: dict[str, int] = {}
+    decrypted_handlers: set[bytes] = set()
     for track_name, handler in CLASSIC_TRACK_HANDLERS.items():
         if handler not in present_handlers:
             continue
@@ -910,6 +1549,7 @@ def decrypt_classic_mp4(
         else:
             key, iv = material
         samples = list_classic_track_samples(buf, handler)
+        decrypted_handlers.add(handler)
         if not samples:
             tracks_decrypted[track_name] = 0
             continue
@@ -923,7 +1563,11 @@ def decrypt_classic_mp4(
             handlers=[h.decode('latin-1', 'replace') for h in sorted(present_handlers)],
             provided=sorted(keys_by_track.keys()),
         )
-    patched = patch_classic_codec_boxes(buf) if patch_boxes else {'mp4a': 0, 'avc1': 0, 'free': 0}
+    patched = (
+        patch_classic_codec_boxes(buf, handlers=decrypted_handlers)
+        if patch_boxes
+        else {'mp4a': 0, 'avc1': 0, 'free': 0}
+    )
     stats = {
         'tracks_decrypted': tracks_decrypted,
         'boxes_patched': patched,

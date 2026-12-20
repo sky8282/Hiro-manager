@@ -39,8 +39,12 @@ def _rotl8(value: int, shift: int) -> int:
     return ((value << (shift & 7)) | (value >> ((8 - shift) & 7))) & 0xFF
 
 
-def _xor_shifts(value: int, left: int, right: int) -> int:
-    return (((value & 0xFFFFFFFF) << left) ^ ((value & 0xFFFFFFFF) >> right)) & 0xFF
+def _maj(a: int, b: int, c: int) -> int:
+    return (a & b) | (c & (a | b))
+
+
+def _mux(s: int, t: int, f: int) -> int:
+    return (s & t) | ((s ^ 0xFF) & f)
 
 
 def _wrapped(step: int, offset: int, size: int) -> int:
@@ -158,158 +162,106 @@ def mutate_file_key_state(initial, tables) -> tuple[bytearray, list[int], bytear
     st = bytearray(initial)
     src = list(tables)
     out = list(tables)
-
-    state_94_lookup = out[initial[40] & 0x3F]
-    state_94_mask = out[64 + (initial[52] & 0x3F)]
-    selected_bits = _byte(((state_94_lookup ^ 0x73) & 0x75) | ((src[33] ^ 0x73) & 0x8A))
-    st[94] = _byte(initial[94] - (
-        ((selected_bits ^ 0x73) &
-         (((src[36] ^ 0x73) & 0x20) | (state_94_mask & src[36]))) |
-        (((selected_bits ^ 0xF3) | ((src[36] ^ 0x73) & 0x20) |
-          (state_94_mask & src[36])) & 0x2B)))
-    st[64] = _byte(initial[64] ^ (FILE_KEY_FIXED_TABLE[initial[85] & 0x3F] & 0x0A) ^ 0x22)
-    bias_2_lookup = out[initial[157] & 0x3F]
-    bias_6_lookup = out[initial[104] & 0x3F]
+    state_94_mask = out[((initial[52] & 0x3F) + 0x40)]
+    selected_bits = (((src[33] & 0x8A) ^ 0x73) ^ (out[(initial[40] & 0x3F)] & 0x75))
+    st[94] = ((initial[94] + (-((((((src[36] & selected_bits) & state_94_mask) ^ 0x23) ^ ((src[36] & selected_bits) & 0x20)) ^ ((src[36] & state_94_mask) & 0x58)) ^ (selected_bits & 0x0B)))) & 0xFF)
+    st[64] = ((initial[64] ^ 0x22) ^ (FILE_KEY_FIXED_TABLE[(initial[85] & 0x3F)] & 0x0A))
+    bias_2_lookup = out[(initial[157] & 0x3F)]
+    bias_6_lookup = out[(initial[104] & 0x3F)]
     out[8] = 0xFC
-    st[175] = _byte(initial[175] - initial[52])
-    bias_1_lookup = out[64 + (initial[44] & 0x3F)]
-    st[100] = _byte(initial[100] - 3)
-    out[67] = _byte(out[initial[17] & 0x3F] + src[67])
-    st[101] = _byte(initial[101] - (
-        _byte((((src[96] ^ 0x73) & 0x8C) |
-               ((FILE_KEY_FIXED_TABLE[initial[57] & 0x3F] ^ 0x73) & 0x73)) ^ 0x30) // 3))
-    state_249_lookup = FILE_KEY_FIXED_TABLE[initial[217] & 0x3F]
-    st[249] = _byte(initial[249] - (
-        (initial[7] >> 1) | ((state_249_lookup & 0x36) ^ 6) |
-        (src[79] & ((state_249_lookup ^ 0x73) | 0x36))))
-    st[30] = _byte(initial[30] ^ 0x58)
-    st[215] = _cube(_byte((out[initial[241] & 0x3F] & 0xC8) | (src[64] & 0x37)))
-    cubed_bits = _cube(_byte((initial[21] & initial[109]) |
-                             ((initial[21] | initial[109]) & 0x73)))
-    out[127] = _byte(out[(-cubed_bits) & 0x3F])
-    table_62_lookup = out[initial[13] & 0x3F]
-    out[62] = _byte(_xor_shifts((table_62_lookup & 0x2C),
-                                (_cube(initial[146]) & 7),
-                                ((-_cube(initial[146])) & 7)))
-    table_11_shift = out[64 + (initial[220] & 0x3F)]
-    majority_bits = _byte((src[74] & initial[131]) |
-                          (src[81] & (src[74] | initial[131])))
-    out[11] = _byte(src[11] + _xor_shifts(majority_bits,
-                                           (-table_11_shift) & 7, table_11_shift & 7))
-    state_67_shift = out[64 + (initial[27] & 0x3F)]
-    st[67] = _byte(initial[67] - _xor_shifts(
-        (initial[10] >> 1),
-        ((-(state_67_shift * state_67_shift)) & 7),
-        (_byte(state_67_shift * state_67_shift) & 7)))
-    st[195] = _byte(initial[195] +
-                    ((FILE_KEY_FIXED_TABLE[initial[136] & 0x3F] & 0xAC) ^ 0x16))
-    bias_4_lookup = out[initial[182] & 0x3F]
-    table_104_left = out[initial[196] & 0x3F]
-    table_104_right = out[64 + (initial[21] & 0x3F)]
-    out[104] = _byte(src[104] + out[64 + (initial[127] & 0x3F)] -
-                     ((table_104_right & table_104_left) |
-                      (((table_104_right ^ 0x32) | (table_104_left ^ 0x32)) & 0x49)))
-    out[50] = _byte(
-        ((((initial[140] + 0x40) &
-           ((out[64 + (initial[65] & 0x3F)] & 2) ^ 0x24)) ^ 0x22) + 0x51) ^ 0x73)
+    st[175] = ((initial[175] + (-initial[52])) & 0xFF)
+    bias_1_lookup = out[((initial[44] & 0x3F) + 0x40)]
+    st[100] = ((initial[100] + 0xFD) & 0xFF)
+    out[67] = ((out[(initial[17] & 0x3F)] + src[67]) & 0xFF)
+    st[101] = ((initial[101] + (-((((src[96] & 0x8C) ^ 0x43) ^ (FILE_KEY_FIXED_TABLE[(initial[57] & 0x3F)] & 0x73)) // 3))) & 0xFF)
+    state_249_lookup = FILE_KEY_FIXED_TABLE[(initial[217] & 0x3F)]
+    st[249] = ((initial[249] + (-(((initial[7] >> 1) | ((state_249_lookup & 0x36) ^ 6)) | (((src[79] & state_249_lookup) & 0xC9) ^ (src[79] & 0x77))))) & 0xFF)
+    st[30] = (initial[30] ^ 0x58)
+    st[215] = _cube(((out[(initial[241] & 0x3F)] & 0xC8) | (src[64] & 0x37)))
+    cubed_bits = _cube((((initial[21] ^ 0x73) & (initial[109] ^ 0x73)) ^ 0x73))
+    out[127] = out[((-cubed_bits) & 0x3F)]
+    table_62_lookup = out[(initial[13] & 0x3F)]
+    out[62] = ((((table_62_lookup & 0x2C) << (_cube(initial[146]) & 7)) & 0xFF) ^ ((table_62_lookup & 0x2C) >> ((-_cube(initial[146])) & 7)))
+    table_11_shift = out[((initial[220] & 0x3F) + 0x40)]
+    majority_bits = _maj(src[74], initial[131], src[81])
+    out[11] = ((src[11] + ((majority_bits << ((-table_11_shift) & 7)) ^ (majority_bits >> (table_11_shift & 7)))) & 0xFF)
+    state_67_shift = out[((initial[27] & 0x3F) + 0x40)]
+    st[67] = ((initial[67] + (-(((initial[10] >> 1) << ((-(state_67_shift * state_67_shift)) & 7)) ^ ((initial[10] >> 1) >> ((state_67_shift * state_67_shift) & 5))))) & 0xFF)
+    st[195] = ((initial[195] + ((FILE_KEY_FIXED_TABLE[(initial[136] & 0x3F)] & 0xAC) ^ 0x16)) & 0xFF)
+    bias_4_lookup = out[(initial[182] & 0x3F)]
+    table_104_left = out[(initial[196] & 0x3F)]
+    table_104_right = out[((initial[21] & 0x3F) + 0x40)]
+    out[104] = ((src[104] + (out[((initial[127] & 0x3F) + 0x40)] + (-_maj(table_104_left, table_104_right, 0x49)))) & 0xFF)
+    out[50] = (((initial[140] & out[((initial[65] & 0x3F) + 0x40)]) & 2) ^ (initial[140] & 0x24))
     st[151] = 0
-    out[2] = _byte(_byte((initial[134] & 0x89) | 0x74) // 5)
-    out[11] = _byte(out[11] +
-                    ((((out[initial[39] & 0x3F] ^ 0x40) + 0x32) & 0x32) |
-                     (_byte((src[20] * 0xAB) >> 9) & 0x4D)))
-    st[237] = _byte(initial[237] + (FILE_KEY_FIXED_TABLE[initial[201] & 0x3F] ^ 0xB8))
-    table_16_lookup = out[(bias_4_lookup + 0x4D) & 0x3F]
-    bias_0_lookup = out[64 + (initial[120] & 0x3F)]
-    out[16] = _byte(src[16] +
-                    (((initial[208] + 0x2B) & (out[8] ^ 0xFF)) |
-                     (out[8] & (table_16_lookup >> 1))))
-    table_75_lookup = out[64 + (initial[162] & 0x3F)]
-    out[75] = _byte(src[75] ^ (
-        _byte((table_75_lookup & 0x7E) |
-              ((src[4] ^ 1) & ((table_75_lookup ^ 0x73) | 0x7E))) >> 1))
-    out[37] = _byte((out[initial[65] & 0x3F] + 0x31) ^ src[37] ^ 0x12)
-    out[117] = _byte(-initial[103] + src[117])
-    st[227] = _byte(initial[227] + (0xFE * out[64 + (initial[173] & 0x3F)]))
-    scaled_lookup = _byte((((FILE_KEY_FIXED_TABLE[initial[56] & 0x3F] ^ 0xA1) * 0xAB) & 0xFE00) >> 9)
-    out[64] = _byte(out[64 + (scaled_lookup & 0x3F)] ^ src[64])
-    out[31] = _byte(src[31] + (-(initial[26] * initial[26])))
-    table_39_lookup = out[initial[136] & 0x3F]
-    table_39_bits = _byte((table_39_lookup & src[66]) |
-                          (src[59] & (table_39_lookup | src[66])))
-    out[39] = _byte(((src[55] >> 1) & table_39_bits) |
-                    (((_byte(src[55] ^ 0x73) >> 1) & 0x3D) ^ 0x39) |
-                    (table_39_bits & 0xBD))
-    shifted_bits = _byte((initial[92] & (src[103] ^ 0xFF)) | (src[103] & 0x8A))
-    out[76] = _byte(src[76] - _xor_shifts(shifted_bits,
-                                          ((initial[155] // 5) & 7),
-                                          ((-(initial[155] // 5)) & 7)))
-    out[26] = _byte(src[26] ^ 0xFD)
-    out[24] = _byte(src[24] + (0xD3 * src[47] * src[47]))
-    bias_11_lookup = out[initial[116] & 0x3F]
-    st[96] = _byte((0xFE * out[64 + (initial[85] & 0x3F)]) - 1)
-    state_39_bits = _byte((initial[39] >> 1) & 0x33)
-    out[54] = _byte(src[54] ^ (
-        out[(state_39_bits + 0x26) & 0x3F] &
-        (FILE_KEY_FIXED_TABLE[initial[33] & 0x3F] ^ 0x47)))
-    table_52_left = out[64 + (initial[239] & 0x3F)]
-    bias_9_lookup = out[64 + (initial[105] & 0x3F)]
-    table_122_bits = _byte((src[20] & (src[35] ^ 0x7F)) |
-                           ((initial[221] + 0x80) & src[35]))
-    out[122] = _byte((((initial[142] & 0x80) | (table_122_bits & 0x7F)) -
-                      ((table_122_bits * 2) & 0xE6) + 0x73) ^ 0x73)
-    st[44] = _byte(initial[44] ^ ((out[initial[171] & 0x3F] // 5) + initial[24]))
-    out[104] = _byte((((initial[137] >> 1) & 0x5F) |
-                      ((src[10] ^ 0x73) & 0x20)) ^ out[104] ^ 0x20)
-    out[25] = _byte(src[25] ^ (_byte((st[67] & 0x4F) ^ 0x20) * 3))
+    out[2] = (((initial[134] & 0x89) | 0x74) // 5)
+    out[11] = ((out[11] + (((src[20] // 3) & 0x4D) ^ (((out[(initial[39] & 0x3F)] ^ 0x40) + 0x32) & 0x32))) & 0xFF)
+    st[237] = ((initial[237] + (FILE_KEY_FIXED_TABLE[(initial[201] & 0x3F)] ^ 0xB8)) & 0xFF)
+    bias_0_lookup = out[((initial[120] & 0x3F) + 0x40)]
+    out[16] = ((src[16] + (((initial[208] + 0x2B) & (out[8] ^ 0xFF)) | (out[8] & (out[((bias_4_lookup + 0x0D) & 0x3F)] >> 1)))) & 0xFF)
+    table_75_lookup = out[((initial[162] & 0x3F) + 0x40)]
+    out[75] = (src[75] ^ ((((src[4] ^ 0x7F) & (table_75_lookup ^ 0x7F)) ^ 0x7E) >> 1))
+    out[37] = ((((out[(initial[65] & 0x3F)] + 0x31) & 0xFF) ^ 0x31) ^ (src[37] ^ 0x23))
+    out[117] = (((-initial[103]) + src[117]) & 0xFF)
+    st[227] = ((initial[227] + (out[((initial[173] & 0x3F) + 0x40)] * 0xFE)) & 0xFF)
+    scaled_lookup = ((FILE_KEY_FIXED_TABLE[(initial[56] & 0x3F)] ^ 0xA1) // 3)
+    out[64] = (out[((scaled_lookup & 0x3F) + 0x40)] ^ src[64])
+    out[31] = ((src[31] + (-(initial[26] * initial[26]))) & 0xFF)
+    table_39_lookup = out[(initial[136] & 0x3F)]
+    table_39_bits = _maj(src[66], src[59], table_39_lookup)
+    out[39] = ((((src[55] >> 1) & table_39_bits) | ((src[55] >> 1) & 0x3D)) | (table_39_bits & 0xBD))
+    shifted_bits = (((initial[92] ^ 0x8A) & (src[103] ^ 0xFF)) ^ 0x8A)
+    out[76] = ((src[76] + (-((shifted_bits << ((initial[155] // 5) & 7)) ^ (shifted_bits >> ((-(initial[155] // 5)) & 7))))) & 0xFF)
+    out[26] = (src[26] ^ 0xFD)
+    out[24] = ((src[24] + (((src[47] * src[47]) * 0x53) + (src[47] * 0x80))) & 0xFF)
+    bias_11_lookup = out[(initial[116] & 0x3F)]
+    st[96] = (((out[((initial[85] & 0x3F) + 0x40)] * 0xFE) + 0xFF) & 0xFF)
+    state_39_bits = ((initial[39] >> 1) & 0x33)
+    out[54] = (((out[((state_39_bits + 0x26) & 0x3F)] & FILE_KEY_FIXED_TABLE[(initial[33] & 0x3F)]) ^ src[54]) ^ (out[((state_39_bits + 0x26) & 0x3F)] & 0x47))
+    table_52_left = out[((initial[239] & 0x3F) + 0x40)]
+    bias_9_lookup = out[((initial[105] & 0x3F) + 0x40)]
+    out[122] = (initial[142] & 0x80) | (_mux(src[35], initial[221], src[20]) & 0x7F)
+    st[44] = (initial[44] ^ (((out[(initial[171] & 0x3F)] // 5) + initial[24]) & 0xFF))
+    out[104] = (((initial[137] >> 1) & 0x5F) ^ ((src[10] & 0x20) ^ out[104]))
+    out[25] = (src[25] ^ ((((st[67] & 0x4F) | 0x20) * 3) & 0xFF))
     out[51] = 0xB5
-    out[100] = _byte(src[100] ^ 0xBD)
-    st[188] = _byte(((((out[initial[37] & 0x3F] ^ 0x73) & 0x5E) |
-                     ((src[81] ^ 0x73) & 0xA1)) ^ 0x7D) + initial[188])
-    table_38_lookup = FILE_KEY_FIXED_TABLE[initial[193] & 0x3F]
-    out[38] = _byte(src[38] - (((table_38_lookup ^ 0x47) & initial[61]) |
-                               (src[84] & ((table_38_lookup ^ 0x47) | initial[61]))))
-    table_52_right = out[initial[159] & 0x3F]
-    out[52] = _byte((((((table_52_left | initial[148]) & 6) ^ 6) &
-                      (table_52_right ^ 0x71)) |
-                     ((table_52_left | initial[148]) & 2) |
-                     ((table_52_right ^ 0x73) & 0x11)) ^ src[52] ^ 0x31)
-    state_39_bias = _byte(state_39_bits + 0x66)
-    table_28_bits = _byte((src[97] & initial[116]) |
-                          (src[30] & (src[97] | initial[116])))
-    shifted_bias = _byte(state_39_bias >> 1)
-    out[28] = _byte((shifted_bias & table_28_bits) |
-                    (out[2] & (table_28_bits | shifted_bias)))
-    table_35_lookup = out[64 + (initial[41] & 0x3F)]
-    bias_12_lookup = out[64 + (st[188] & 0x3F)]
-    table_35_bits = _byte((table_35_lookup & initial[247]) |
-                          (src[96] & (table_35_lookup | initial[247])))
-    shifted_table = _byte(_xor_shifts(src[111], (initial[4] & 7), ((-initial[4]) & 7)))
-    out[35] = _byte(src[35] + ((table_35_bits & shifted_table) |
-                               (out[62] & shifted_table) |
-                               (table_35_bits & out[62])))
-    square_input = _byte((src[53] & (src[123] ^ 0xFF)) | (src[123] & 0x23))
-    out[20] = _byte(square_input * square_input)
-    out[42] = _byte(src[42] + src[3] - ((src[125] & 0x25) ^ 0x0A))
-
-    bias_bits = _byte((bias_0_lookup & src[81]) |
-                      (src[73] & (bias_0_lookup | src[81])))
-    shifted_constant = _xor_shifts(0x37, src[3] & 7, (-src[3]) & 7)
+    out[100] = (src[100] ^ 0xBD)
+    st[188] = (((src[81] & 0xA1) + (initial[188] + ((out[(initial[37] & 0x3F)] & 0x5E) ^ 0x0E))) & 0xFF)
+    table_38_lookup = FILE_KEY_FIXED_TABLE[(initial[193] & 0x3F)]
+    out[38] = ((src[38] + (-_maj(initial[61], src[84], (table_38_lookup ^ 0x47)))) & 0xFF)
+    table_52_right = out[(initial[159] & 0x3F)]
+    table_52_or = initial[148] | table_52_left
+    out[52] = src[52] ^ (
+        0x20 | ((table_52_or | table_52_right) & 2) | (table_52_right & (((table_52_or ^ 0xFF) & 4) | 0x11))
+    )
+    state_39_bias = ((state_39_bits + 0x66) & 0xFF)
+    table_28_bits = _maj(src[97], initial[116], src[30])
+    shifted_bias = (state_39_bias >> 1)
+    out[28] = _maj(out[2], shifted_bias, table_28_bits)
+    table_35_lookup = out[((initial[41] & 0x3F) + 0x40)]
+    bias_12_lookup = out[((st[188] & 0x3F) + 0x40)]
+    table_35_bits = _maj(initial[247], src[96], table_35_lookup)
+    shifted_table = (((src[111] << (initial[4] & 7)) & 0xFF) ^ (src[111] >> ((-initial[4]) & 7)))
+    out[35] = ((src[35] + _maj(out[62], shifted_table, table_35_bits)) & 0xFF)
+    square_input = (((src[53] ^ 0x23) & (src[123] ^ 0xFF)) ^ 0x23)
+    out[20] = ((square_input * square_input) & 0xFF)
+    out[42] = ((src[42] + (src[3] + (0xF6 - (src[125] & 0x25)))) & 0xFF)
+    bias_bits = _maj(src[81], src[73], bias_0_lookup)
+    shifted_constant = (((0x37 << (src[3] & 7)) & 0xFF) ^ (0x37 >> ((-src[3]) & 7)))
     reduced = _reduction_input((
-        _byte((bias_bits & src[117]) |
-              (((bias_bits ^ 0x30) | (src[117] ^ 0x30)) & 0x4F)),
-        _byte(bias_1_lookup // 5),
-        _byte(((initial[125] & 0xC9) | 2) ^ ((bias_2_lookup ^ 0xFF) - 2)),
-        _byte(cubed_bits + 0x80),
-        _byte(bias_4_lookup + 0x1A),
-        _byte(scaled_lookup + 0x6F),
-        _byte((((src[68] & 0x9F) ^ 0x3E) & (bias_6_lookup * bias_6_lookup)) ^ 0x4B),
-        _byte((shifted_constant & 0x2D) | ((shifted_constant | 0x2D) & src[82])),
+        ((src[117] ^ 0x4F) & (bias_bits ^ 0x4F)) ^ 0x4F,
+        bias_1_lookup // 5,
+        (initial[125] & 0xC9) ^ (((bias_2_lookup + 2) & 0xFF) ^ 0xFD),
+        cubed_bits ^ 0x80,
+        (bias_4_lookup + 0x1A) & 0xFF,
+        (scaled_lookup + 0x6F) & 0xFF,
+        (((src[68] & 0x9F) ^ 0x3E) & (bias_6_lookup * bias_6_lookup)) ^ 0x4B,
+        ((src[82] ^ 0x2D) & (shifted_constant ^ 0x2D)) ^ 0x2D,
         state_39_bias,
-        _byte(((bias_9_lookup ^ 0x73) & 0x20) |
-              (((table_52_left | initial[148]) ^ 0x14) & 0xC6)),
-        _byte(FILE_KEY_FIXED_TABLE[initial[239] & 0x3F] ^ 0x73),
-        _byte(_byte((initial[69] & 0x55) ^ 0x22) * (bias_11_lookup ^ 0xFF)),
-        _byte(bias_12_lookup ^ 0x73),
+        (((initial[148] | table_52_left) & 0xC6) ^ 0x24) ^ (bias_9_lookup & 0x20),
+        FILE_KEY_FIXED_TABLE[(initial[239] & 0x3F)] ^ 0x73,
+        (((initial[69] & 0x55) | 0x22) * (bias_11_lookup ^ 0xFF)) & 0xFF,
+        bias_12_lookup ^ 0x73,
     ))
     return st, out, reduced
 

@@ -71,6 +71,7 @@ __all__ = [
     "ckc_wrap_key",
     "decrypt_ckc_slabs",
     "unwrap_ckc_extended",
+    "decrypt_extended_blob_payload",
     "unwrap_ckc",
 ]
 
@@ -133,6 +134,30 @@ def decrypt_ckc_slabs(ckc: CkcMessage, *, r1: bytes, anti_replay_seed: bytes) ->
         return _kotone_ckc.decrypt_ckc_slabs(ckc, r1=r1, anti_replay_seed=anti_replay_seed)
     except _kotone_ckc.CkcError as error:
         raise _wrap_ckc_error(error) from error
+
+
+def decrypt_extended_blob_payload(
+    extended_ck: ExtendedCkPayload,
+    session_key: bytes,
+) -> bytes:
+    """Decrypt the 448-byte ExtendedCK payload using the SPC session key."""
+    helper = getattr(_kotone_ckc, "decrypt_extended_blob_payload", None)
+    if helper is not None:
+        try:
+            return helper(extended_ck, session_key)
+        except _kotone_ckc.CkcError as error:
+            raise _wrap_ckc_error(error) from error
+    key = bytes(session_key)
+    if len(key) != 16:
+        raise CkcError("session key must be 16 bytes", length=len(key))
+    iv = bytes(extended_ck.wrapped_key)
+    if len(iv) != 16:
+        raise CkcError("ExtendedCK wrapped key (CBC IV) must be 16 bytes", length=len(iv))
+    ciphertext = bytes(extended_ck.extended_blob)
+    if not ciphertext or len(ciphertext) % 16:
+        raise CkcError("ExtendedCK extended blob must be 16-byte aligned", length=len(ciphertext))
+    from .crypto import cbc_decrypt
+    return cbc_decrypt(key, iv, ciphertext)
 
 
 def unwrap_ckc_extended(

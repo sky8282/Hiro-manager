@@ -366,7 +366,7 @@ def inspect_key_sources(
         },
         'classic-fpc': {
             'available': _classic_available(),
-            'missing': [] if _classic_available() else ['classic_vm.xz'],
+            'missing': [] if _classic_available() else ['classic'],
         },
     }
 
