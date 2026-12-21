@@ -31,6 +31,10 @@ jobs:
           - goos: linux
             goarch: arm64
             output: Hiro-manager-linux-arm64
+          - goos: linux
+            goarch: arm
+            goarm: 7
+            output: Hiro-manager-linux-armv7  
           - goos: windows
             goarch: amd64
             output: Hiro-manager-windows-amd64.exe
@@ -50,6 +54,7 @@ jobs:
           CGO_ENABLED: "0"
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
+          GOARM: ${{ matrix.goarm }}
         run: |
           mkdir -p dist
           go build -trimpath -ldflags="-s -w" -o "dist/${{ matrix.output }}" .
