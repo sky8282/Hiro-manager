@@ -66,7 +66,12 @@ func main() {
 	configPath := flag.String("config", "config.yaml", "path to config.yaml")
 	flag.Parse()
 
-	appCfg, err := loadAppConfig(*configPath)
+	cfgPath := resolveConfigPath(*configPath)
+	if err := ensureConfigFile(cfgPath); err != nil {
+		log.Fatalf("create default config failed: %v", err)
+	}
+
+	appCfg, err := loadAppConfig(cfgPath)
 	if err != nil {
 		log.Fatalf("load config failed: %v", err)
 	}
@@ -170,7 +175,7 @@ func main() {
 	signal.Notify(sighupCh, syscall.SIGHUP)
 	go func() {
 		for range sighupCh {
-			if reloaded, err := loadAppConfig(*configPath); err == nil {
+			if reloaded, err := loadAppConfig(cfgPath); err == nil {
 				manager.AppCfg = reloaded
 				eff := ResolveEffectiveConfig(reloaded.Server, store.LoadRuntimeConfig())
 				proxy.SyncLimits(eff)

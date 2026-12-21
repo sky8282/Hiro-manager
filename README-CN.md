@@ -14,7 +14,11 @@
 
 ```text
 .
+├── .github/
+│   └── workflows/
+│       └── build.yml    # GitHub Actions 一键全平台编译（macOS/Linux/Windows）与可选 Release 发布
 ├── main.go              # 程序入口、静态资源与网关路由、分区域端口启动、SIGHUP 热重载与优雅退出
+├── default_config.go    # 内置默认 config.yaml 模板与启动缺失时同目录自动生成
 ├── types.go             # 全局常量、配置/数据模型、密钥格式解析、IP/URL 工具与 Storefront 区域映射
 ├── store.go             # SQLite WAL 持久化存储与旧版 manager.json 单次自动迁移
 ├── auth.go              # bcrypt 密码哈希、HMAC Cookie、同源 CSRF、RBAC、Bearer/X-Compat-Key 与 CORS
@@ -23,20 +27,22 @@
 ├── pipeline.go          # 预取 Key 0ms 静态短路、输入归一与 cbcs / aes128cbc / x86 GF(2) 实时合成
 ├── catalog.go           # 跨区 404 按需 Apple Music Catalog 版权与歌词探测（24h 缓存 + 网页 JWT 回退）
 ├── eafp.go              # EAFP 多源池调度器（本地重叠区域优先、健康分层、SWRR、单源限流、亲和性与盲试熔断）
-├── process.go           # Hiro.py PTY 进程托管、密码脱敏捕获、Storefront 自动校正、健康探活与会话巡检
+├── process.go           # Hiro.py 跨平台进程托管、密码脱敏捕获、Storefront 自动校正、健康探活与会话巡检
+├── process_unix.go      # Linux / macOS 平台 PTY 终端启动与进程组信号终止（SIGTERM / SIGKILL）
+├── process_windows.go   # Windows 平台标准管道 I/O 转发与 taskkill 进程树终止
 ├── telemetry.go         # 1h / 24h / 7d 时序指标聚合与 Linux CPU / 内存 / 网卡实时监控
 ├── proxy.go             # 统一网关入口、/region/{cc}/*、分区域监听与全局/单 IP 并发与速率限制
-├── ws.go                # 鉴权 WebSocket Hub、按角色/OwnerID 强隔离推送与 PTY 终端转发
+├── ws.go                # 鉴权 WebSocket Hub、按角色/OwnerID 强隔离推送与终端转发
 ├── admin_api.go         # 登录、自助挂号、源池治理、策略配置与在线探测 REST API
 ├── index.html           # Web 控制台页面（默认暗色模式、双卡片独立高度、超过 2 个账号弹窗总览、xterm.js 终端）
 ├── style.css            # 控制台毛玻璃样式表（支持暗色/浅色主题与响应式布局）
 ├── Hiro.py              # Python 薄壳服务（调用 hiro/ 目录，暴露 /health /status /check /token /m3u8 /key /lyrics）
 ├── hiro/                # 上游 Hiro 核心源码目录（上游更新直接覆盖此目录即可）
 ├── requirements.txt     # Python 后端依赖清单
-├── config.yaml          # 服务端、Wrapper 与分区域端口配置文件
+├── config.yaml          # 服务端、Wrapper 与分区域端口配置文件（缺失时运行二进制自动生成于同目录）
 ├── go.mod / go.sum      # Go 模块依赖定义
-├── README.md            # 中文说明文档
-├── README_EN.md         # 英文说明文档
+├── README.md            # 英文说明文档
+├── README-CN.md         # 中文说明文档
 ├── instances/           # 运行时生成的账号会话目录（普通用户隔离于 instances/{owner}_{region}_{port}/）
 ├── hiro_manager.db      # 运行时生成的 SQLite WAL 数据库（用户、进程、桥接、配置、L2 缓存与监控数据）
 └── manager.json         # 旧版状态文件（首次启动且数据库无进程记录时自动迁移导入）
@@ -48,7 +54,7 @@
 
 - **Go**：1.21+（推荐最新稳定版）
 - **Python**：3.10+
-- **操作系统**：Linux（生产推荐，系统 CPU / 内存 / 网卡监控读取 `/proc/*`）或 macOS（支持交叉编译 Linux 静态二进制）
+- **操作系统**：Linux（生产推荐，系统 CPU / 内存 / 网卡监控读取 `/proc/*`）、macOS 或 Windows（AMD64 / ARM64；Windows 上如无 `python3` 命令，需将 `config.yaml` 中 `wrapper.python_bin` 改为 `"python"`）
 
 ### 2. 安装 Python 依赖
 
@@ -130,15 +136,20 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o H
 # Windows ARM64
 CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o Hiro-manager-windows-arm64.exe .
 
-# 启动服务
+# 启动服务（同目录缺少 config.yaml 时将自动生成默认配置）
 ./Hiro-manager
 
 # 或指定配置文件启动
 ./Hiro-manager -config config.yaml
 ```
 
-> 启动时请确保工作目录下存在 `config.yaml`、`index.html`、`style.css`、`Hiro.py` 与 `hiro/` 目录；`main.go` 直接从当前目录提供 `index.html` 和 `style.css`（强制返回 `Content-Type: text/css; charset=utf-8`）。
-> 修改 `config.yaml` 后执行 `kill -HUP <PID>` 可热重载配置、同步限流参数并递增 `cacheEpoch`，无需中断现有运行进程。
+#### GitHub Actions 一键编译
+
+仓库内置 `.github/workflows/build.yml` 工作流：进入 GitHub 仓库的 **Actions → Build Hiro-manager → Run workflow** 点击运行，即可自动并行编译上述全部 6 个平台的零 CGO 二进制并在 **Artifacts** 下载；若填写可选参数 `release_tag`（如 `v1.0.0`），还会自动生成 `SHA256SUMS.txt` 并发布 GitHub Release。
+
+> 启动时若二进制同目录不存在 `config.yaml`，程序会自动生成包含默认配置与 44 个分区域端口（`7001–7044`）的 `config.yaml`（默认管理员密码为 `admin`，公网部署请及时修改）。
+> 请确保工作目录下存在 `index.html`、`style.css`、`Hiro.py` 与 `hiro/` 目录；`main.go` 直接从当前目录提供 `index.html` 和 `style.css`（强制返回 `Content-Type: text/css; charset=utf-8`）。
+> Linux / macOS 修改 `config.yaml` 后可执行 `kill -HUP <PID>` 热重载配置、同步限流参数并递增 `cacheEpoch`（无需中断子进程）；Windows 修改后重启进程即可生效。
 
 ## 工作原理与请求流程
 
@@ -177,8 +188,9 @@ Go 网关（server.web_listen 或分区域监听端口）
      - `cbcs`：Hex 原生格式（`/region/{cc}/*` 与分区域独立端口默认输出此格式）。
      - `x86`：纯 Go GF(2) 矩阵实时合成白盒模板，兼容旧版白盒客户端。
 
-3. **Python 薄壳与进程自愈（`Hiro.py` / `process.go`）**
+3. **Python 薄壳与跨平台进程自愈（`Hiro.py` / `process.go` / `process_unix.go` / `process_windows.go`）**
    - `Hiro.py` 内置内存 Key 缓存（`4096`）、`/m3u8` 内联 CKC 临时缓存（`512` 条 / `180s`）、Token 缓存（`60s`）及 `75s` 上游锁卡死检测（卡死时 `/health` 返回 `503`）。
+   - Linux / macOS 通过 `process_unix.go` 使用 PTY 与进程组信号（`SIGTERM` / `SIGKILL`）托管子进程；Windows 通过 `process_windows.go` 使用标准管道（stdin / stdout / stderr）与 `taskkill /T /F` 清理进程树，零 CGO 跨平台运行。
    - 进程启动后前 `60s` 每秒探测 `/health`，就绪后转为每 `5s` 探活：连续失败 `2` 次摘流（`unhealthy`），连续失败 `4` 次强制终止并重启。
    - `15s` 内连续崩溃 `5` 次自动暂停重启防止死循环；每 `6h` 低频执行 `/check` 会话巡检，失效自动标记 `EXPIRED`。
    - 子进程输出命中 `config.yaml` 中 `wrapper.restart_patterns` 的任意关键词时立即强杀并重启。
@@ -279,6 +291,7 @@ Go 网关（server.web_listen 或分区域监听端口）
 
 ## 账号数据与目录说明
 
+- 未检测到配置文件时，编译后的二进制会自动在自身所在目录生成默认 `config.yaml`（通过 `go run .` 运行时则生成在当前工作目录）。
 - 用户哈希、进程配置、远程桥接、运行时策略、L2 缓存与时序统计统一保存在 `hiro_manager.db`（SQLite WAL 模式）。
 - 首次启动且数据库无进程记录时，若存在旧版 `manager.json` 会自动迁移导入一次。
 - 登录后的账号会话文件（`store.json` 等）默认保存在 `instances/{region}_{port}/`（普通用户隔离在 `instances/{owner}_{region}_{port}/`）。

@@ -14,7 +14,11 @@ English / [简体中文](./README-CN.md)
 
 ```text
 .
+├── .github/
+│   └── workflows/
+│       └── build.yml    # GitHub Actions one-click multi-platform build (macOS/Linux/Windows) & optional Release
 ├── main.go              # Entrypoint, static & gateway routes, regional listeners, SIGHUP reload & graceful shutdown
+├── default_config.go    # Embedded default config.yaml template & auto-generation next to binary when missing
 ├── types.go             # Constants, config/data models, key-format resolution, URL/IP helpers & storefront map
 ├── store.go             # SQLite WAL persistence and one-time legacy manager.json migration
 ├── auth.go              # bcrypt hashing, HMAC cookie, same-origin CSRF, RBAC, Bearer/X-Compat-Key & CORS
@@ -23,20 +27,22 @@ English / [简体中文](./README-CN.md)
 ├── pipeline.go          # Prefetch key short-circuit, normalization & cbcs / aes128cbc / x86 GF(2) synthesis
 ├── catalog.go           # On-demand Apple Music Catalog probe (24h cache + web JWT fallback) for 404 recovery
 ├── eafp.go              # EAFP pool scheduler (local priority on region overlap, health tiers, SWRR, limits, affinity)
-├── process.go           # Hiro.py PTY supervisor, password masking, storefront correction, /health probes & patrol
+├── process.go           # Hiro.py cross-platform supervisor, password masking, storefront correction, /health & patrol
+├── process_unix.go      # Linux / macOS PTY startup & process-group termination (SIGTERM / SIGKILL)
+├── process_windows.go   # Windows standard pipe I/O forwarding & taskkill process-tree cleanup
 ├── telemetry.go         # 1h / 24h / 7d metric aggregation and Linux CPU / memory / network monitors
 ├── proxy.go             # Unified gateway, /region/{cc}/*, regional port servers & global/per-IP rate limits
-├── ws.go                # Authenticated WebSocket hub, owner/role isolation & PTY forwarding
+├── ws.go                # Authenticated WebSocket hub, owner/role isolation & terminal forwarding
 ├── admin_api.go         # Auth, public onboarding, pool governance, runtime config & online probe REST API
 ├── index.html           # Web console (dark mode default, dual independent cards, overflow modal, xterm.js PTY)
 ├── style.css            # Split glassmorphism stylesheet (dark/light themes & responsive grid)
 ├── Hiro.py              # Python thin-shell HTTP worker (/health /status /check /token /m3u8 /key /lyrics)
 ├── hiro/                # Upstream Hiro core package (replace this directory to update upstream)
 ├── requirements.txt     # Python dependencies for Hiro.py & hiro/
-├── config.yaml          # Server, wrapper & regional listener port configuration
+├── config.yaml          # Server, wrapper & regional ports (auto-generated next to binary if missing on startup)
 ├── go.mod / go.sum      # Go module dependencies
-├── README.md            # Chinese documentation
-├── README_EN.md         # English documentation
+├── README.md            # English documentation
+├── README-CN.md         # Chinese documentation
 ├── instances/           # Runtime session directories (isolated per user under instances/{owner}_{region}_{port}/)
 ├── hiro_manager.db      # Runtime SQLite WAL database (users, processes, relays, config, L2 cache & metrics)
 └── manager.json         # Legacy state file (auto-migrated once if the database has no process records)
@@ -48,7 +54,7 @@ English / [简体中文](./README-CN.md)
 
 - **Go**: 1.21+
 - **Python**: 3.10+
-- **OS**: Linux recommended for production (CPU / memory / network stats read `/proc/*`); macOS supported for cross-compiling static Linux binaries.
+- **OS**: Linux (recommended for production; host CPU / memory / network stats read `/proc/*`), macOS, or Windows (AMD64 / ARM64; set `wrapper.python_bin` in `config.yaml` to `"python"` on Windows if `python3` is unavailable).
 
 ### 2. Install Python Dependencies
 
@@ -130,15 +136,20 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o H
 # Windows ARM64
 CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o Hiro-manager-windows-arm64.exe .
 
-# Start 
+# Start (auto-generates a default config.yaml next to the binary if missing)
 ./Hiro-manager
 
 # Or specify a configuration file
 ./Hiro-manager -config config.yaml
 ```
 
-> Keep `config.yaml`, `index.html`, `style.css`, `Hiro.py`, and `hiro/` accessible from the working directory; `main.go` serves `index.html` and `style.css` directly from disk (`Content-Type: text/css; charset=utf-8` for `style.css`).
-> Send `kill -HUP <PID>` after editing `config.yaml` to hot-reload configuration, sync rate limits, and bump `cacheEpoch` without stopping running workers.
+#### GitHub Actions One-Click Build
+
+The repository includes `.github/workflows/build.yml`. Open **Actions → Build Hiro-manager → Run workflow** to build all 6 zero-CGO platform binaries in parallel and download them from **Artifacts**. Supplying the optional `release_tag` input (e.g., `v1.0.0`) also generates `SHA256SUMS.txt` and publishes a GitHub Release automatically.
+
+> If `config.yaml` is missing when launching the compiled binary, a default `config.yaml` with 44 regional ports (`7001–7044`) is automatically created alongside the executable (default `admin_password` is `admin` — change it before exposing publicly).
+> Keep `index.html`, `style.css`, `Hiro.py`, and `hiro/` accessible from the working directory; `main.go` serves `index.html` and `style.css` directly from disk (`Content-Type: text/css; charset=utf-8` for `style.css`).
+> On Linux / macOS, send `kill -HUP <PID>` after editing `config.yaml` to hot-reload configuration, sync rate limits, and bump `cacheEpoch` without stopping running workers; on Windows, restart the binary to apply changes.
 
 ## Architecture & Request Flow
 
@@ -176,8 +187,9 @@ Go Gateway (server.web_listen or regional ports)
      - `cbcs`: native hex format (default on `/region/{cc}/*` and regional listener ports).
      - `x86`: pure-Go GF(2) white-box template synthesized at runtime for legacy clients.
 
-3. **Worker Supervision & Self-Healing (`Hiro.py` / `process.go`)**
+3. **Cross-Platform Worker Supervision & Self-Healing (`Hiro.py` / `process.go` / `process_unix.go` / `process_windows.go`)**
    - `Hiro.py` maintains an in-memory key cache (`4096`), inline CKC cache from `/m3u8` (`512` entries / `180s`), token cache (`60s`), and a `75s` lock-stuck watchdog (`/health` returns `503` if stuck).
+   - Linux / macOS uses `process_unix.go` (PTY + `SIGTERM` / `SIGKILL` process groups); Windows uses `process_windows.go` (stdin / stdout / stderr pipes + `taskkill /T /F` process-tree cleanup) for full zero-CGO cross-platform support.
    - Go polls `/health` every `1s` for up to `60s` on startup, then every `5s` (`2` consecutive failures drain traffic; `4` trigger kill & restart).
    - `5` crashes within `15s` pause auto-restart; a `6h` `/check` patrol marks expired sessions as `EXPIRED`; matching any string in `wrapper.restart_patterns` triggers immediate restart.
 
@@ -277,6 +289,7 @@ Each request allows at most `3` attempts within an `18s` retry budget (`10s` per
 
 ## Data & Session Directories
 
+- When no config file is found, the compiled binary automatically writes a default `config.yaml` into the binary's directory (`go run .` writes to the current working directory).
 - User password hashes, process configs, remote relays, runtime policies, L2 cache, and telemetry buckets are stored in `hiro_manager.db` (SQLite WAL).
 - Legacy `manager.json` is migrated automatically once on first startup when the database has no process records.
 - Account session files (`store.json`, etc.) are stored under `instances/{region}_{port}/` (or `instances/{owner}_{region}_{port}/` for regular users) and removed automatically when deleting managed instances from the WebUI.
