@@ -739,10 +739,7 @@ SESSION_EXPIRED_CODES = frozenset({
     "-5000",
     "401",
 })
-NON_EXPIRED_SERVICE_CODES = frozenset({"3058", "-29004", "-22947", "5113", "3077", "3046"})
-# Playback/authorization service codes describe content/storefront eligibility, never
-# an expired login session; a precheck must surface them as a clear error.
-PLAYBACK_AUTH_CODES = frozenset({"5113", "3077", "3046", "3006"})
+NON_EXPIRED_SERVICE_CODES = frozenset({"3058", "-29004", "-22947"})
 _HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b", re.IGNORECASE)
 
 
@@ -751,32 +748,6 @@ def _clean_code(value: Any) -> str:
         return ""
     return str(value).strip()
 
-def _doc_service_codes(doc: dict | None) -> set[str]:
-    """Return the non-zero service/status codes carried by a store document."""
-    if not isinstance(doc, dict):
-        return set()
-    codes: set[str] = set()
-    for key in ("failureType", "errorCode", "status"):
-        code = _clean_code(doc.get(key))
-        if code and code != "0":
-            codes.add(code)
-    return codes
-
-
-def _playback_authorization_reason(code: str, source: str | None) -> str:
-    """Return a clear playback/authorization refusal reason for a known service code."""
-    from .errors import service_error_hint
-
-    labels = {
-        "5113": "FairPlay subscription keybag/sbsync refresh refused",
-        "3077": "playback asset unavailable for this account or storefront",
-        "3046": "item playback not permitted in this storefront/region",
-        "3006": "account authorization refused for playback",
-    }
-    label = labels.get(code, "playback authorization refused")
-    base = f"playback/authorization error (failure={code}, source={source or 'none'}): {label}"
-    hint = service_error_hint(code)
-    return f"{base} - {hint}" if hint else base
 
 def classify_session_failure(
     *,
@@ -811,10 +782,23 @@ def classify_session_failure(
                 "failure_type": failure,
                 "error_code": error_code,
             }
-        # Only an explicit SESSION_EXPIRED_CODES hit (or 401/403 handled above) marks
-        # the session expired. A non-session service failure such as a 5113 playback
-        # refusal is NOT an expired login; the caller reports it as a clear service
-        # error instead of triggering the misleading "Session expired ... relogin".
+        has_nonzero_err = bool(error_code and error_code != "0")
+        has_nonzero_status = bool(doc_status and doc_status != "0")
+        if (failure or has_nonzero_err or has_nonzero_status) and not doc.get("songList"):
+            detail_parts = []
+            if failure:
+                detail_parts.append(f"failure={failure}")
+            if has_nonzero_err:
+                detail_parts.append(f"errorCode={error_code}")
+            if has_nonzero_status and not detail_parts:
+                detail_parts.append(f"status={doc_status}")
+            return {
+                "expired": True,
+                "reason": "store rejected session (" + ", ".join(detail_parts) + ")",
+                "http_status": http_status,
+                "failure_type": failure,
+                "error_code": error_code,
+            }
 
     if error is not None:
         message = str(error)
@@ -1054,14 +1038,7 @@ def _sanitize_subscription_status(raw: Any) -> dict[str, Any]:
     top_status = raw.get("status")
     if isinstance(top_status, (str, int)) and not isinstance(top_status, bool):
         out["status"] = top_status
-    for key in (
-        "isSubscribed",
-        "isActive",
-        "active",
-        "subscribed",
-        "isFamilySubscription",
-        "isPurchaser",
-    ):
+    for key in ("isSubscribed", "isActive", "active", "subscribed"):
         if isinstance(raw.get(key), bool):
             out[key] = raw[key]
     if raw.get("expirationDate") is not None:
@@ -1126,13 +1103,6 @@ def _parse_epoch_seconds(value: Any) -> float | None:
     return num
 
 
-def _optional_bool_field(mapping: Any, key: str) -> bool | None:
-    if not isinstance(mapping, dict):
-        return None
-    val = mapping.get(key)
-    return val if isinstance(val, bool) else None
-
-
 def evaluate_subscription_status(
     doc: dict | None,
     *,
@@ -1148,7 +1118,6 @@ def evaluate_subscription_status(
         "expires_at": None,
         "reason": None,
         "source": source,
-        "is_family": False,
     }
     if not isinstance(doc, dict):
         return result
@@ -1180,27 +1149,6 @@ def evaluate_subscription_status(
     music_block = sub_root.get("music") if isinstance(sub_root.get("music"), dict) else None
     candidate = music_block if music_block is not None else sub_root
 
-    # Detect Family Sharing / shared-member entitlements. For Family Sharing
-    # members (isFamilySubscription=True or isPurchaser=False) and live
-    # subscription status replies, Apple frequently returns status="Enabled"
-    # alongside a historical/past expirationDate from an earlier individual or
-    # bundle cycle. Do not override Apple's authoritative Enabled status to
-    # expired in those cases.
-    is_family = (
-        _optional_bool_field(candidate, "isFamilySubscription") is True
-        or _optional_bool_field(sub_root, "isFamilySubscription") is True
-    )
-    is_purchaser = _optional_bool_field(candidate, "isPurchaser")
-    if is_purchaser is None and candidate is not sub_root:
-        is_purchaser = _optional_bool_field(sub_root, "isPurchaser")
-    if is_family:
-        result["is_family"] = True
-    trust_active_over_past_expiry = (
-        source in (SUBSCRIPTION_STATUS_ENDPOINT, ACCOUNT_FLAGS_ENDPOINT)
-        or is_family
-        or is_purchaser is False
-    )
-
     expires_at = _parse_epoch_seconds(candidate.get("expirationDate"))
     if expires_at is None and candidate is not sub_root:
         expires_at = _parse_epoch_seconds(sub_root.get("expirationDate"))
@@ -1216,16 +1164,13 @@ def evaluate_subscription_status(
         lowered = raw_status.lower()
         if lowered in _SUB_ACTIVE_STATES:
             if expires_at is not None and expires_at <= current_time:
-                if trust_active_over_past_expiry:
-                    result["expires_at"] = None
-                else:
-                    result["state"] = "expired"
-                    result["active"] = False
-                    result["reason"] = reason_text or f"subscription expired (status={raw_status})"
-                    return result
-            result["state"] = "active"
-            result["active"] = True
-            result["reason"] = reason_text
+                result["state"] = "expired"
+                result["active"] = False
+                result["reason"] = reason_text or f"subscription expired (status={raw_status})"
+            else:
+                result["state"] = "active"
+                result["active"] = True
+                result["reason"] = reason_text
             return result
         if lowered in _SUB_EXPIRED_STATES:
             result["state"] = "expired"
@@ -1248,14 +1193,11 @@ def evaluate_subscription_status(
                 result["reason"] = reason_text or f"{bool_key}=false"
                 return result
             if expires_at is not None and expires_at <= current_time:
-                if trust_active_over_past_expiry:
-                    result["expires_at"] = None
-                else:
-                    result["state"] = "expired"
-                    result["active"] = False
-                    result["raw_status"] = result["raw_status"] or f"{bool_key}=true(expired)"
-                    result["reason"] = reason_text or "subscription expirationDate has passed"
-                    return result
+                result["state"] = "expired"
+                result["active"] = False
+                result["raw_status"] = result["raw_status"] or f"{bool_key}=true(expired)"
+                result["reason"] = reason_text or "subscription expirationDate has passed"
+                return result
             result["state"] = "active"
             result["active"] = True
             result["raw_status"] = result["raw_status"] or f"{bool_key}=true"
@@ -1290,10 +1232,6 @@ def format_subscription_error(info: dict[str, Any]) -> str:
         headline = "Subscription precheck failed: subscription has expired"
     elif state == "restricted":
         headline = "Subscription precheck failed: account is restricted"
-    elif state == "authorization_refused":
-        headline = "Subscription precheck failed: playback authorization refused"
-    elif state == "service_error":
-        headline = "Subscription precheck failed: playback service error"
     else:
         headline = "Subscription precheck failed: no active subscription"
     return (
@@ -1314,27 +1252,19 @@ def precheck_subscription(
     """Run a lightweight subscription precheck before subPlaybackDispatch.
 
     Step 1 inspects cached subscriptionStatus/accountFlags on the session (0 requests).
-    Step 2, when local status is unknown and allow_online=True, probes the real
-    account-flags bag endpoint (bounded by max_requests). Session expiry is judged
-    only from SESSION_EXPIRED_CODES/401/403; playback refusals (5113/3077/3046) are
-    reported as clear authorization errors rather than an expired login.
+    Step 2, when local status is unknown and allow_online=True, probes
+    getSubscriptionStatusSrv and falls back to account-flags (bounded by max_requests).
     """
     current_time = time.time() if now is None else float(now)
-    stale_local: dict[str, Any] | None = None
     account = getattr(session, "account", None)
     if isinstance(account, dict):
         local_eval = evaluate_subscription_status(account, now=current_time, source="session")
         if local_eval["active"] is True:
             return {**local_eval, "ok": True, "requests": 0, "skipped": False}
         if local_eval["active"] is False:
-            if local_eval["state"] != "expired":
-                return {**local_eval, "ok": False, "requests": 0, "skipped": False}
-            # Cached session expirationDate may be stale after renewal; verify online.
-            stale_local = local_eval
+            return {**local_eval, "ok": False, "requests": 0, "skipped": False}
 
     if not allow_online or client is None or max_requests <= 0:
-        if stale_local is not None:
-            return {**stale_local, "ok": False, "requests": 0, "skipped": False}
         return {
             "ok": True,
             "state": "unknown",
@@ -1348,7 +1278,7 @@ def precheck_subscription(
         }
 
     requests_used = 0
-    for endpoint in (ACCOUNT_FLAGS_ENDPOINT,):
+    for endpoint in (SUBSCRIPTION_STATUS_ENDPOINT, ACCOUNT_FLAGS_ENDPOINT):
         if requests_used >= max_requests:
             break
         try:
@@ -1408,35 +1338,6 @@ def precheck_subscription(
                 "failure_info": failure_info,
             }
 
-        signals = _doc_service_codes(doc)
-        playback = signals & PLAYBACK_AUTH_CODES
-        if playback:
-            code = sorted(playback)[0]
-            return {
-                "ok": False,
-                "state": "authorization_refused",
-                "active": False,
-                "raw_status": code,
-                "expires_at": None,
-                "reason": _playback_authorization_reason(code, endpoint),
-                "source": endpoint,
-                "requests": requests_used,
-                "skipped": False,
-            }
-        if signals:
-            code = sorted(signals)[0]
-            return {
-                "ok": False,
-                "state": "service_error",
-                "active": False,
-                "raw_status": code,
-                "expires_at": None,
-                "reason": _playback_authorization_reason(code, endpoint),
-                "source": endpoint,
-                "requests": requests_used,
-                "skipped": False,
-            }
-
         evaluated = evaluate_subscription_status(doc, now=current_time, source=endpoint)
         if evaluated["active"] is True:
             if isinstance(account, dict):
@@ -1451,8 +1352,6 @@ def precheck_subscription(
                 sanitized_flags = _sanitize_account_flags(doc.get("accountFlags"))
                 if sanitized_flags:
                     account["accountFlags"] = sanitized_flags
-            if stale_local is not None:
-                return {**stale_local, "ok": False, "requests": requests_used, "skipped": False}
             return {
                 **evaluated,
                 "ok": True,
@@ -1460,9 +1359,6 @@ def precheck_subscription(
                 "requests": requests_used,
                 "skipped": False,
             }
-
-    if stale_local is not None:
-        return {**stale_local, "ok": False, "requests": requests_used, "skipped": False}
 
     return {
         "ok": True,

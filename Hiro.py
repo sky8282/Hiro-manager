@@ -10,7 +10,7 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 FIXED_KEY_URI = "skd://itunes.apple.com/P000000000/s1/e1"
 PREFETCH_KEY_HEX = "32b8ade1769e26b1ffb8986352793fc6"
@@ -69,6 +69,44 @@ def _create_runtime(runtime_cls, base_dir: Path, region: str | None, proxy: str 
         return runtime_cls.create(base_dir, **kwargs)
 
 
+def _classify_error_status(exc: Exception) -> int:
+    for attr in ("status_code", "status", "code"):
+        val = getattr(exc, attr, None)
+        if isinstance(val, int) and 400 <= val <= 599:
+            return val
+    msg = str(exc).lower()
+    if "429" in msg or "rate limit" in msg or "too many requests" in msg:
+        return 429
+    if (
+        "401" in msg
+        or "403" in msg
+        or "session expired" in msg
+        or "sign in" in msg
+        or "signin" in msg
+        or "unauthorized" in msg
+        or "subscription" in msg
+        or "not subscribed" in msg
+        or "password token" in msg
+        or "session not ready" in msg
+    ):
+        return 503
+    if (
+        "404" in msg
+        or "not found" in msg
+        or "unavailable" in msg
+        or "not available" in msg
+        or "no playlist" in msg
+        or "no hls" in msg
+        or "no lyrics" in msg
+        or "region" in msg
+        or "territor" in msg
+    ):
+        return 404
+    if "timeout" in msg or "timed out" in msg:
+        return 504
+    return 502
+
+
 def run_login(runtime_cls, base_dir: Path, region: str | None, proxy: str | None) -> int:
     rt = _create_runtime(runtime_cls, base_dir, region=region, proxy=proxy)
     try:
@@ -104,9 +142,11 @@ def run_login(runtime_cls, base_dir: Path, region: str | None, proxy: str | None
 
 
 class KeyServiceState:
-    def __init__(self, runtime, base_dir: Path):
+    def __init__(self, runtime, base_dir: Path, region: str, proxy: str | None):
         self.runtime = runtime
         self.base_dir = base_dir
+        self.region = region
+        self.proxy = proxy
         self.lock = threading.RLock()
         self.cache_lock = threading.Lock()
         self._ctx: dict | None = None
@@ -115,6 +155,37 @@ class KeyServiceState:
         self._token_cache: tuple[dict, float] | None = None
         self.key_cache: OrderedDict[str, dict] = OrderedDict()
         self.inline_ckc: OrderedDict[str, tuple[bytes, float]] = OrderedDict()
+        self._amp_http = None
+
+    def _get_amp_http(self):
+        if self._amp_http is not None:
+            return self._amp_http
+        import httpx
+
+        kwargs = {
+            "timeout": httpx.Timeout(15.0, connect=8.0),
+            "follow_redirects": True,
+        }
+        if self.proxy:
+            kwargs["proxy"] = self.proxy
+        try:
+            self._amp_http = httpx.Client(http2=True, **kwargs)
+        except TypeError:
+            kwargs.pop("proxy", None)
+            if self.proxy:
+                kwargs["proxies"] = self.proxy
+            self._amp_http = httpx.Client(**kwargs)
+        except Exception:
+            self._amp_http = httpx.Client(**kwargs)
+        return self._amp_http
+
+    def close(self) -> None:
+        if self._amp_http is not None:
+            try:
+                self._amp_http.close()
+            except Exception:
+                pass
+            self._amp_http = None
 
     @contextmanager
     def _upstream_guard(self):
@@ -198,25 +269,35 @@ class KeyServiceState:
                 return None
             return data
 
+    def _invalidate_cached_tokens(self) -> None:
+        with self.cache_lock:
+            self._token_cache = None
+
     def _set_cached_tokens(self, data: dict) -> None:
         if not data.get("music_token"):
             return
         with self.cache_lock:
             self._token_cache = (data, time.monotonic() + TOKEN_CACHE_TTL)
 
-    def get_tokens(self) -> dict:
-        cached = self._get_cached_tokens()
-        if cached is not None:
-            return cached
-        with self._upstream_guard():
+    def get_tokens(self, force_refresh: bool = False) -> dict:
+        if not force_refresh:
             cached = self._get_cached_tokens()
             if cached is not None:
                 return cached
-            api_token, mut, _ = self.runtime._ensure_amp_lyrics_tokens(self.ctx)
-            if not mut:
+        with self._upstream_guard():
+            if not force_refresh:
+                cached = self._get_cached_tokens()
+                if cached is not None:
+                    return cached
+            api_token, mut, _ = self.runtime._ensure_amp_lyrics_tokens(
+                self.ctx, force_refresh=force_refresh
+            )
+            if not mut and not force_refresh:
                 api_token, mut, _ = self.runtime._ensure_amp_lyrics_tokens(
                     self.ctx, force_refresh=True
                 )
+            if not mut:
+                raise RuntimeError("session expired: empty media_user_token")
             profile = self.ctx.get("store_profile")
             device_id = (
                 getattr(profile, "device_id", "")
@@ -230,6 +311,22 @@ class KeyServiceState:
             }
             self._set_cached_tokens(data)
             return data
+
+    def check_session(self) -> dict:
+        try:
+            tokens = self.get_tokens(force_refresh=True)
+            valid = bool(tokens.get("music_token") and tokens.get("developer_token"))
+            return {
+                "valid": valid,
+                "region": self.region,
+                "reason": "" if valid else "missing tokens",
+            }
+        except Exception as exc:
+            return {
+                "valid": False,
+                "region": self.region,
+                "reason": str(exc),
+            }
 
     def get_m3u8(self, adam_id: str) -> str:
         from hiro.subplayback import (
@@ -304,6 +401,66 @@ class KeyServiceState:
             self._set_cached_key(uri, data)
             return data
 
+    def _fetch_amp_lyrics(
+        self,
+        adam_id: str,
+        endpoint: str,
+        tokens: dict,
+        language: str,
+        script: str,
+    ) -> tuple[int, str]:
+        country = quote(self.region or "us", safe="")
+        song_id = quote(adam_id, safe="")
+        url = f"https://amp-api.music.apple.com/v1/catalog/{country}/songs/{song_id}/{endpoint}"
+        params = {"extend": "ttmlLocalizations"}
+        if language:
+            params["l[lyrics]"] = language
+        if script:
+            params["l[script]"] = script
+        headers = {
+            "Authorization": f"Bearer {tokens['developer_token']}",
+            "Media-User-Token": tokens["music_token"],
+            "Origin": "https://music.apple.com",
+            "Accept": "application/json",
+        }
+        resp = self._get_amp_http().get(url, params=params, headers=headers)
+        if resp.status_code != 200:
+            return resp.status_code, ""
+        doc = resp.json()
+        items = doc.get("data") if isinstance(doc, dict) else None
+        if not isinstance(items, list) or not items:
+            return 404, ""
+        attrs = items[0].get("attributes") if isinstance(items[0], dict) else None
+        if not isinstance(attrs, dict):
+            return 404, ""
+        ttml = str(attrs.get("ttmlLocalizations") or attrs.get("ttml") or "").strip()
+        if not ttml:
+            return 404, ""
+        return 200, ttml
+
+    def get_lyrics(
+        self,
+        adam_id: str,
+        syllable: bool = True,
+        language: str = "",
+        script: str = "",
+    ) -> tuple[int, str]:
+        endpoints = ("syllable-lyrics", "lyrics") if syllable else ("lyrics",)
+        tokens = self.get_tokens(force_refresh=False)
+        for ep in endpoints:
+            status, ttml = self._fetch_amp_lyrics(adam_id, ep, tokens, language, script)
+            if status in (401, 403):
+                self._invalidate_cached_tokens()
+                tokens = self.get_tokens(force_refresh=True)
+                status, ttml = self._fetch_amp_lyrics(
+                    adam_id, ep, tokens, language, script
+                )
+            if status == 200 and ttml:
+                return 200, ttml
+            if status in (429, 500, 502, 503, 504):
+                return status, ""
+        return 404, ""
+
 
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
@@ -337,12 +494,33 @@ def make_handler(svc: KeyServiceState):
             try:
                 if parsed.path == "/health":
                     if svc.is_ready():
-                        self._send_json(200, {"code": 0, "data": {"ok": True}})
+                        self._send_json(200, {"code": 0, "msg": "SUCCESS", "data": {"ok": True}})
                     else:
                         self._send_json(503, {"code": 503, "msg": "not ready"})
                     return
+                if parsed.path == "/status":
+                    ready = svc.is_ready()
+                    self._send_json(
+                        200,
+                        {
+                            "code": 0,
+                            "msg": "SUCCESS",
+                            "data": {
+                                "ready": ready,
+                                "status": ready,
+                                "clientCount": 1 if ready else 0,
+                                "regions": [svc.region],
+                                "name": "hiro-py-worker",
+                            },
+                        },
+                    )
+                    return
+                if parsed.path == "/check":
+                    res = svc.check_session()
+                    self._send_json(200, {"code": 0, "msg": "SUCCESS", "data": res})
+                    return
                 if parsed.path == "/token":
-                    self._send_json(200, {"code": 0, "data": svc.get_tokens()})
+                    self._send_json(200, {"code": 0, "msg": "SUCCESS", "data": svc.get_tokens()})
                     return
                 if parsed.path == "/m3u8":
                     adam_id = (qs.get("adamId") or [""])[0].strip()
@@ -350,7 +528,13 @@ def make_handler(svc: KeyServiceState):
                         self._send_json(400, {"code": 400, "msg": "missing adamId"})
                         return
                     m3u8_url = svc.get_m3u8(adam_id)
-                    self._send_json(200, {"code": 0, "data": {"m3u8": m3u8_url}})
+                    if not m3u8_url:
+                        self._send_json(404, {"code": 404, "msg": "no playlist url returned"})
+                        return
+                    self._send_json(
+                        200,
+                        {"code": 0, "msg": "SUCCESS", "data": {"adamId": adam_id, "m3u8": m3u8_url}},
+                    )
                     return
                 if parsed.path == "/key":
                     adam_id = (qs.get("adamId") or [""])[0].strip()
@@ -359,11 +543,31 @@ def make_handler(svc: KeyServiceState):
                         self._send_json(400, {"code": 400, "msg": "missing uri"})
                         return
                     data = svc.get_key(adam_id or "0", uri)
-                    self._send_json(200, {"code": 0, "data": data})
+                    self._send_json(200, {"code": 0, "msg": "SUCCESS", "data": data})
+                    return
+                if parsed.path == "/lyrics":
+                    adam_id = (qs.get("adamId") or [""])[0].strip()
+                    if not adam_id:
+                        self._send_json(400, {"code": 400, "msg": "missing adamId"})
+                        return
+                    syl_raw = (qs.get("syllable") or ["true"])[0].strip().lower()
+                    syllable = syl_raw not in ("0", "false")
+                    language = (qs.get("language") or [""])[0].strip()
+                    script = (qs.get("script") or [""])[0].strip()
+                    status, ttml = svc.get_lyrics(
+                        adam_id, syllable=syllable, language=language, script=script
+                    )
+                    if status == 200 and ttml:
+                        self._send_json(200, {"code": 0, "msg": "SUCCESS", "data": {"lyrics": ttml}})
+                    elif status == 404:
+                        self._send_json(404, {"code": 404, "msg": "no lyrics available"})
+                    else:
+                        self._send_json(status, {"code": status, "msg": f"lyrics upstream HTTP {status}"})
                     return
                 self._send_json(404, {"code": 404, "msg": "not found"})
             except Exception as exc:
-                self._send_json(500, {"code": 500, "msg": str(exc)})
+                status = _classify_error_status(exc)
+                self._send_json(status, {"code": status, "msg": str(exc)})
 
     return Handler
 
@@ -399,12 +603,13 @@ def main() -> int:
         return run_login(Runtime, base_dir, region=region, proxy=proxy)
 
     rt = _create_runtime(Runtime, base_dir, region=region, proxy=proxy)
-    svc = KeyServiceState(rt, base_dir)
+    svc = KeyServiceState(rt, base_dir, region=region, proxy=proxy)
     try:
         _ = svc.ctx
     except Exception as exc:
         sys.stderr.write(f"startup failed (session not ready): {exc}\n")
         sys.stderr.flush()
+        svc.close()
         return 1
 
     server = ReusableThreadingHTTPServer((args.host, args.port), make_handler(svc))
@@ -422,6 +627,7 @@ def main() -> int:
         pass
     finally:
         server.server_close()
+        svc.close()
     return 0
 
 

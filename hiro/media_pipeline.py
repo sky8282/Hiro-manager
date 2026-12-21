@@ -4,26 +4,21 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
-import ctypes
 import errno
-import functools
 import os
 import subprocess
-import sys
 import tempfile
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import urljoin
 
 from . import m3u8 as playlist_mod
 from .errors import ConfigError, MediaError, NetError, PlaylistError
 from .log import format_bytes, get_logger, sanitize_url
 from .media import (
     FASTSTART_HEAD_TYPES,
-    FREE_FORM_MEAN,
     TrackMetadata,
-    _iter_raw_boxes,
     _patch_moov_chunk_offsets,
     decrypt_classic_mp4,
     decrypt_fragment,
@@ -34,7 +29,6 @@ from .media import (
     patch_mfra_offsets,
     patch_moof_base_offsets,
     strip_protection,
-    upsert_moov_freeform_tag,
     upsert_moov_metadata,
 )
 
@@ -124,68 +118,13 @@ def _cleanup_part(part: Path) -> None:
         pass
 
 
-_RENAME_NOREPLACE = 1
-_RENAME_EXCL = 4
-_AT_FDCWD = -100
-
-
-@functools.lru_cache(maxsize=1)
-def _load_libc():
-    """Return the process C library handle, or ``None`` when ctypes cannot load it."""
-    try:
-        return ctypes.CDLL(None, use_errno=True)
-    except OSError:  # pragma: no cover - depends on the host libc layout
-        return None
-
-
-def _rename_noreplace(src: Path, dst: Path) -> bool:
-    """Atomically rename ``src`` onto ``dst`` without ever replacing ``dst``.
-
-    Uses kernel-level no-replace primitives (``renameat2`` on Linux,
-    ``renamex_np`` on macOS, ``os.rename`` on Windows, which refuses to overwrite)
-    so a concurrent writer can never be silently clobbered. Returns ``False`` when
-    the platform or filesystem cannot express that operation, letting the caller
-    fall back to the hard-link commit path.
-    """
-    if os.name == 'nt':
-        try:
-            os.rename(src, dst)
-        except FileExistsError as exc:
-            raise _refuse_overwrite(dst) from exc
-        return True
-    libc = _load_libc()
-    if libc is None:
-        return False
-    try:
-        if sys.platform == 'darwin':
-            result = libc.renamex_np(os.fsencode(src), os.fsencode(dst), _RENAME_EXCL)
-        else:
-            result = libc.renameat2(
-                _AT_FDCWD, os.fsencode(src), _AT_FDCWD, os.fsencode(dst), _RENAME_NOREPLACE,
-            )
-    except (AttributeError, OSError):
-        return False
-    if result == 0:
-        return True
-    error_number = ctypes.get_errno()
-    if error_number in (errno.EEXIST, errno.ENOTEMPTY):
-        raise _refuse_overwrite(dst)
-    return False
-
-
 def _commit_part(part: Path, target: Path, *, overwrite: bool) -> None:
     if overwrite:
         os.replace(part, target)
         return
     if target.exists() or target.is_symlink():
         raise _refuse_overwrite(target)
-    if _rename_noreplace(part, target):
-        return
-    if os.name == 'nt' or not hasattr(os, 'link'):
-        # Some platforms (e.g. Android Python builds) ship no os.link;
-        # use a checked rename there instead of raising AttributeError.
-        if target.exists() or target.is_symlink():
-            raise _refuse_overwrite(target)
+    if os.name == 'nt':
         try:
             os.rename(part, target)
             return
@@ -206,47 +145,6 @@ def _commit_part(part: Path, target: Path, *, overwrite: bool) -> None:
 
 
 _STREAM_COPY_CHUNK = 1024 * 1024
-# Tag/faststart rewrites copy the media payload in small fixed chunks (mirroring
-# gamdl's bounded tag writer) so peak memory stays flat regardless of file size.
-_TAG_COPY_CHUNK = 8 * 1024
-# A ``moov`` box must be parsed in memory to rewrite chunk offsets; refuse rather
-# than risk unbounded allocation on a pathological container.
-_MAX_MOOV_BYTES = 64 * 1024 * 1024
-
-
-def _defragment_in_place(
-    target: Path,
-    *,
-    metadata: TrackMetadata | None = None,
-    faststart: bool = True,
-    fsync: bool = True,
-) -> bool:
-    """Convert a fragmented MP4 file to progressive M4A/MP4 in place when it has moof boxes.
-
-    Returns ``True`` when defragmentation ran (including metadata/faststart/free-padding
-    in a single pass), or ``False`` when the file was not fragmented.
-    """
-    from .defrag import FASTSTART_FREE_PADDING_BYTES, defragment_file
-
-    top_boxes = list_top_level_boxes(target)
-    if not any(entry[0] == 'moof' for entry in top_boxes):
-        return False
-    temporary = target.with_name(target.name + '.defrag.part')
-    try:
-        defragment_file(
-            target,
-            temporary,
-            overwrite=True,
-            metadata=metadata,
-            faststart=faststart,
-            free_padding=FASTSTART_FREE_PADDING_BYTES if faststart else 0,
-            fsync=fsync,
-        )
-        os.replace(temporary, target)
-    except BaseException:
-        _cleanup_part(temporary)
-        raise
-    return True
 
 
 def finalize_m4a_file(
@@ -254,32 +152,16 @@ def finalize_m4a_file(
     *,
     metadata: TrackMetadata | None = None,
     faststart: bool = True,
-    progressive: bool = False,
-    fsync: bool = True,
 ) -> Path:
-    """Stream-remux an MP4/M4A file in place with faststart, metadata, and/or progressive defrag."""
+    """Stream-remux an MP4/M4A file in place with faststart (moov first) and/or metadata tags."""
     target = Path(path)
-    has_meta = metadata is not None and not metadata.is_empty()
-    if progressive and _defragment_in_place(
-        target,
-        metadata=metadata if has_meta else None,
-        faststart=faststart,
-        fsync=fsync,
-    ):
-        return target
     top = list_top_level_boxes(target)
     if not top:
         return target
     moov_indices = [idx for idx, entry in enumerate(top) if entry[0] == 'moov']
     if not moov_indices:
         return target
-    _moov_type, _moov_start, _moov_size = top[moov_indices[0]]
-    if _moov_size > _MAX_MOOV_BYTES:
-        raise MediaError(
-            'moov box is too large to rewrite with bounded memory',
-            size=_moov_size,
-            limit=_MAX_MOOV_BYTES,
-        )
+    has_meta = metadata is not None and not metadata.is_empty()
     already_faststart = is_faststart_boxes([entry[0].encode('latin-1') for entry in top])
     if not has_meta and (not faststart or already_faststart):
         return target
@@ -312,7 +194,11 @@ def finalize_m4a_file(
             cursor += b_len
         return mapping
 
-    patched_moov, offset_map = _patch_moov_to_fixed_point(new_moov, _build_offset_map)
+    offset_map = _build_offset_map(len(new_moov))
+    patched_moov, resized = _patch_moov_chunk_offsets(new_moov, offset_map)
+    if resized:
+        offset_map = _build_offset_map(len(patched_moov))
+        patched_moov, _ = _patch_moov_chunk_offsets(patched_moov, offset_map)
 
     tmp = target.with_name(target.name + '.mux.part')
     try:
@@ -333,267 +219,18 @@ def finalize_m4a_file(
                 else:
                     remaining = b_size
                     while remaining > 0:
-                        chunk = src.read(min(_TAG_COPY_CHUNK, remaining))
+                        chunk = src.read(min(_STREAM_COPY_CHUNK, remaining))
                         if not chunk:
                             raise MediaError('unexpected EOF while remuxing box', box=b_type)
                         dst.write(chunk)
                         remaining -= len(chunk)
             dst.flush()
-            if fsync:
-                os.fsync(dst.fileno())
+            os.fsync(dst.fileno())
         os.replace(tmp, target)
     except BaseException:
         _cleanup_part(tmp)
         raise
     return target
-
-
-def _patch_moov_to_fixed_point(
-    new_moov: bytes,
-    build_offset_map,
-) -> tuple[bytes, list[tuple[int, int, int]]]:
-    """Re-patch original ``new_moov`` chunk offsets until box length stabilizes.
-
-    Always re-patches from the unshifted ``new_moov`` so ``stco`` -> ``co64``
-    upgrades and 64-bit container header normalization never double-shift or
-    desynchronize chunk offsets.
-    """
-    assumed_len = len(new_moov)
-    offset_map = build_offset_map(assumed_len)
-    patched_moov, _ = _patch_moov_chunk_offsets(new_moov, offset_map)
-    for _ in range(4):
-        if len(patched_moov) == assumed_len:
-            return patched_moov, offset_map
-        assumed_len = len(patched_moov)
-        offset_map = build_offset_map(assumed_len)
-        patched_moov, _ = _patch_moov_chunk_offsets(new_moov, offset_map)
-    if len(patched_moov) != assumed_len:
-        raise MediaError('moov chunk-offset rewrite did not converge')
-    return patched_moov, offset_map
-
-
-def _free_box_header(total_size: int) -> bytes:
-    if total_size == 0:
-        return b''
-    if 8 <= total_size <= 0xFFFFFFFF:
-        return total_size.to_bytes(4, 'big') + b'free'
-    if total_size >= 16:
-        return (1).to_bytes(4, 'big') + b'free' + total_size.to_bytes(8, 'big')
-    raise MediaError('invalid free box size', size=total_size)
-
-
-def _write_zeros(fp, count: int) -> None:
-    if count <= 0:
-        return
-    zero_chunk = bytes(min(_TAG_COPY_CHUNK, count))
-    remaining = count
-    while remaining > 0:
-        n = min(len(zero_chunk), remaining)
-        fp.write(zero_chunk if n == len(zero_chunk) else zero_chunk[:n])
-        remaining -= n
-
-
-def write_mp4_freeform_tag(
-    path,
-    name: str,
-    value: str,
-    *,
-    mean: str = FREE_FORM_MEAN,
-    fsync: bool = True,
-) -> Path:
-    """Upsert a single ``----`` freeform tag in an MP4/M4A file without clobbering existing tags.
-
-    Uses zero-shift in-place ``moov`` replacement when ``meta/free`` or an
-    adjacent top-level ``free``/``skip`` box absorbs the size delta; otherwise
-    falls back to a bounded-memory atomic streaming remux that updates
-    ``stco``/``co64``, ``moof``, and ``mfra`` offsets.
-    """
-    target = Path(path)
-    clean_name = (name or '').strip()
-    clean_value = (value or '').strip()
-    if not clean_name or not clean_value:
-        return target
-    top = list_top_level_boxes(target)
-    if not top:
-        return target
-    moov_indices = [idx for idx, entry in enumerate(top) if entry[0] == 'moov']
-    if not moov_indices:
-        raise MediaError('no moov box found in MP4 container', path=str(target))
-    moov_idx = moov_indices[0]
-    _moov_type, moov_start, moov_size = top[moov_idx]
-    if moov_size > _MAX_MOOV_BYTES:
-        raise MediaError(
-            'moov box is too large to rewrite with bounded memory',
-            size=moov_size,
-            limit=_MAX_MOOV_BYTES,
-        )
-    with target.open('rb') as src:
-        src.seek(moov_start)
-        old_moov = src.read(moov_size)
-    new_moov = upsert_moov_freeform_tag(old_moov, clean_name, clean_value, mean=mean)
-    if new_moov == old_moov:
-        return target
-
-    delta = len(new_moov) - moov_size
-    if delta == 0:
-        with target.open('r+b') as fp:
-            try:
-                fp.seek(moov_start)
-                fp.write(new_moov)
-                fp.flush()
-                if fsync:
-                    os.fsync(fp.fileno())
-            except BaseException:
-                try:
-                    fp.seek(moov_start)
-                    fp.write(old_moov)
-                    fp.flush()
-                except OSError:
-                    pass
-                raise
-        return target
-
-    if (
-        moov_idx + 1 < len(top)
-        and top[moov_idx + 1][0] in ('free', 'skip')
-        and top[moov_idx + 1][1] == moov_start + moov_size
-    ):
-        free_start = top[moov_idx + 1][1]
-        free_size = top[moov_idx + 1][2]
-        remaining_free = free_size - delta
-        valid_free = (
-            remaining_free == 0
-            or (8 <= remaining_free <= 0xFFFFFFFF)
-            or remaining_free > 0xFFFFFFFF
-        )
-        if valid_free:
-            free_hdr = _free_box_header(remaining_free)
-            with target.open('r+b') as fp:
-                fp.seek(free_start)
-                orig_free_hdr = fp.read(min(16, free_size))
-                try:
-                    fp.seek(moov_start)
-                    fp.write(new_moov)
-                    if free_hdr:
-                        fp.write(free_hdr)
-                    if delta < 0:
-                        _write_zeros(fp, max(0, -delta - len(free_hdr)))
-                    fp.flush()
-                    if fsync:
-                        os.fsync(fp.fileno())
-                except BaseException:
-                    try:
-                        fp.seek(moov_start)
-                        fp.write(old_moov)
-                        fp.seek(free_start)
-                        fp.write(orig_free_hdr)
-                        fp.flush()
-                    except OSError:
-                        pass
-                    raise
-            return target
-    elif delta <= -8:
-        free_hdr = _free_box_header(-delta)
-        with target.open('r+b') as fp:
-            try:
-                fp.seek(moov_start)
-                fp.write(new_moov)
-                fp.write(free_hdr)
-                _write_zeros(fp, -delta - len(free_hdr))
-                fp.flush()
-                if fsync:
-                    os.fsync(fp.fileno())
-            except BaseException:
-                try:
-                    fp.seek(moov_start)
-                    fp.write(old_moov)
-                    fp.flush()
-                except OSError:
-                    pass
-                raise
-        return target
-
-    order = list(range(len(top)))
-
-    def _build_offset_map(moov_len: int) -> list[tuple[int, int, int]]:
-        cursor = 0
-        mapping: list[tuple[int, int, int]] = []
-        for idx in order:
-            _bt, b_start, b_size = top[idx]
-            b_len = moov_len if idx == moov_idx else b_size
-            mapping.append((b_start, b_start + b_size, cursor))
-            cursor += b_len
-        return mapping
-
-    patched_moov, offset_map = _patch_moov_to_fixed_point(new_moov, _build_offset_map)
-
-    fd, tmp_name = tempfile.mkstemp(
-        dir=str(target.parent),
-        prefix=f'.{target.name}.',
-        suffix='.tag.part',
-    )
-    tmp = Path(tmp_name)
-    try:
-        with os.fdopen(fd, 'wb') as dst, target.open('rb') as src:
-            for idx in order:
-                if idx == moov_idx:
-                    dst.write(patched_moov)
-                    continue
-                b_type, b_start, b_size = top[idx]
-                src.seek(b_start)
-                if b_type in ('moof', 'mfra'):
-                    raw = src.read(b_size)
-                    if b_type == 'moof':
-                        raw = patch_moof_base_offsets(raw, offset_map)
-                    else:
-                        raw = patch_mfra_offsets(raw, offset_map)
-                    dst.write(raw)
-                else:
-                    remaining = b_size
-                    while remaining > 0:
-                        chunk = src.read(min(_TAG_COPY_CHUNK, remaining))
-                        if not chunk:
-                            raise MediaError('unexpected EOF while remuxing box', box=b_type)
-                        dst.write(chunk)
-                        remaining -= len(chunk)
-            dst.flush()
-            if fsync:
-                os.fsync(dst.fileno())
-        os.replace(tmp, target)
-    except BaseException:
-        _cleanup_part(tmp)
-        raise
-    return target
-
-
-def _shift_segment_base_offsets(segment: bytes, delta: int) -> bytes:
-    """Shift explicit ``tfhd.base_data_offset`` values in a segment by ``delta`` bytes."""
-    if delta == 0 or not segment:
-        return segment
-    data: bytearray | None = None
-    for b_type, _b_start, b_payload, b_end in _iter_raw_boxes(segment, 0, len(segment)):
-        if b_type != b'moof':
-            continue
-        for c_type, _c_start, c_payload, c_end in _iter_raw_boxes(segment, b_payload, b_end):
-            if c_type != b'traf':
-                continue
-            for t_type, _t_start, t_payload, t_end in _iter_raw_boxes(segment, c_payload, c_end):
-                if t_type != b'tfhd' or t_end - t_payload < 16:
-                    continue
-                flags = int.from_bytes(segment[t_payload + 1:t_payload + 4], 'big')
-                if flags & 0x000001:
-                    old_off = int.from_bytes(segment[t_payload + 8:t_payload + 16], 'big')
-                    new_off = old_off + delta
-                    if new_off < 0:
-                        raise MediaError(
-                            'shifted tfhd base_data_offset is negative',
-                            old_offset=old_off,
-                            delta=delta,
-                        )
-                    if data is None:
-                        data = bytearray(segment)
-                    data[t_payload + 8:t_payload + 16] = new_off.to_bytes(8, 'big')
-    return bytes(data) if data is not None else segment
 
 
 def write_plaintext_stream(
@@ -610,8 +247,6 @@ def write_plaintext_stream(
     keep_part_on_error: bool = False,
     metadata: TrackMetadata | None = None,
     faststart: bool = False,
-    progressive: bool = False,
-    fsync: bool = True,
 ) -> Path:
     """Stream-decrypt media segments to disk with optional key rotation and M4A finalization."""
     # Same output as write_plaintext, but one segment is held in memory at a time,
@@ -631,7 +266,6 @@ def write_plaintext_stream(
             total = None
     step = max(1, (total + 3) // 4) if (total is not None and total > 0) else 5
     init_out = strip_protection(init) if strip else init
-    init_delta = len(init_out) - len(init)
     written_bytes = len(init_out)
     count = 0
     last_logged = 0
@@ -646,8 +280,6 @@ def write_plaintext_stream(
                 else:
                     seg_key, seg_iv = key, iv
                 plain = decrypt_segment(segment, seg_key, tencs, seg_iv)
-                if init_delta != 0:
-                    plain = _shift_segment_base_offsets(plain, init_delta)
                 handle.write(plain)
                 handle.flush()
                 written_bytes += len(plain)
@@ -660,10 +292,9 @@ def write_plaintext_stream(
                     _log.info('segments: %d downloaded/decrypted (%s)', count, format_bytes(written_bytes))
                     last_logged = count
             handle.flush()
-            if fsync:
-                os.fsync(handle.fileno())
-        if faststart or progressive or (metadata is not None and not metadata.is_empty()):
-            finalize_m4a_file(part, metadata=metadata, faststart=faststart, progressive=progressive, fsync=fsync)
+            os.fsync(handle.fileno())
+        if faststart or (metadata is not None and not metadata.is_empty()):
+            finalize_m4a_file(part, metadata=metadata, faststart=faststart)
         _commit_part(part, target, overwrite=overwrite)
     except BaseException:
         if not keep_part_on_error:
@@ -827,16 +458,7 @@ def iter_segments_concurrent(
 def _join_media_url(base_url: str, uri: str) -> str:
     if uri.startswith(('http://', 'https://')):
         return uri
-    joined = urljoin(base_url, uri)
-    # Apple Music video media playlists sign the playlist URL with an accessKey
-    # query parameter and reference segments/init maps by relative filename.
-    # Keep that query on resolved relative resources (plain urljoin drops it).
-    base_query = urlsplit(base_url).query
-    if base_query:
-        parts = urlsplit(joined)
-        if not parts.query:
-            joined = urlunsplit((parts.scheme, parts.netloc, parts.path, base_query, parts.fragment))
-    return joined
+    return urljoin(base_url, uri)
 
 
 def download_and_decrypt_segments(
@@ -853,12 +475,10 @@ def download_and_decrypt_segments(
     keep_part_on_error: bool = False,
     metadata: TrackMetadata | None = None,
     faststart: bool = False,
-    progressive: bool = False,
     concurrency: int = DEFAULT_CONCURRENCY,
     segment_retries: int = DEFAULT_SEGMENT_RETRIES,
     segment_backoff: float = DEFAULT_SEGMENT_BACKOFF,
     sleep_fn=time.sleep,
-    fsync: bool = True,
 ) -> Path:
     """Download HLS/fMP4 segments (optionally concurrently), decrypt in index order, and commit atomically."""
     workers = validate_concurrency(concurrency)
@@ -921,8 +541,6 @@ def download_and_decrypt_segments(
         keep_part_on_error=keep_part_on_error,
         metadata=metadata,
         faststart=faststart,
-        progressive=progressive,
-        fsync=fsync,
     )
 
 
@@ -992,63 +610,6 @@ def _download_classic_bytes(
     )
 
 
-def _download_classic_bytes_resumable(
-    *,
-    url: str,
-    headers: dict | None,
-    part: Path,
-    expected_size: int | None,
-    stream_client,
-    fsync: bool = True,
-) -> bytes:
-    """Stream a Classic asset into ``part`` resuming at the last complete box.
-
-    ``part`` (the target ``.part``) accumulates raw downloaded bytes. When a
-    previous attempt left a partial file, :func:`hiro.mp4stream.resume_offset`
-    yields a box-boundary restart point that never lands mid-box; any trailing
-    incomplete box is truncated before the resumed range is appended. Any
-    transport, size or box-completeness failure raises so the caller can fall
-    back to a fresh, non-resumed download.
-    """
-    from .mp4stream import resume_offset
-
-    start = 0
-    if part.exists():
-        try:
-            start = resume_offset(part)
-        except OSError:
-            start = 0
-        current = part.stat().st_size
-        if start < current:
-            with part.open('r+b') as handle:
-                handle.truncate(start)
-        elif start > current:
-            start = 0
-    mode = 'ab' if start > 0 else 'wb'
-    iterator = stream_client.stream_bytes(url, start=start, headers=headers)
-    try:
-        with part.open(mode) as handle:
-            for chunk in iterator:
-                if chunk:
-                    handle.write(chunk)
-            handle.flush()
-            if fsync:
-                os.fsync(handle.fileno())
-    finally:
-        close = getattr(iterator, 'close', None)
-        if callable(close):
-            close()
-    total = part.stat().st_size
-    if expected_size is not None and total != expected_size:
-        raise MediaError(
-            'resumed classic download size mismatch',
-            expected=expected_size,
-            actual=total,
-        )
-    if resume_offset(part) != total:
-        raise MediaError('resumed classic download left a truncated trailing box')
-    return part.read_bytes()
-
 def download_and_decrypt_classic(
     http,
     asset,
@@ -1060,15 +621,11 @@ def download_and_decrypt_classic(
     keep_part_on_error: bool = False,
     metadata: TrackMetadata | None = None,
     faststart: bool = True,
-    progressive: bool = False,
-    resume: bool = False,
-    stream_client=None,
     verify_chunks: bool = True,
     patch_boxes: bool = True,
     retries: int = DEFAULT_SEGMENT_RETRIES,
     backoff_base: float = DEFAULT_SEGMENT_BACKOFF,
     sleep_fn=time.sleep,
-    fsync: bool = True,
 ) -> tuple[Path, dict]:
     """Download, verify, decrypt, and atomically commit a non-fragmented Classic MP4/M4V/M4P asset."""
     from .classic import verify_classic_chunks
@@ -1078,34 +635,15 @@ def download_and_decrypt_classic(
     target.parent.mkdir(parents=True, exist_ok=True)
     part = part_path_for(target)
     try:
-        raw = None
-        if resume and stream_client is not None and hasattr(stream_client, 'stream_bytes'):
-            try:
-                raw = _download_classic_bytes_resumable(
-                    url=asset.url,
-                    headers=headers,
-                    part=part,
-                    expected_size=getattr(asset, 'file_size', None),
-                    stream_client=stream_client,
-                    fsync=fsync,
-                )
-            except BaseException as resume_exc:
-                _log.warning(
-                    'classic resume failed (%s: %s); re-downloading from scratch',
-                    type(resume_exc).__name__, resume_exc,
-                )
-                _cleanup_part(part)
-                raw = None
-        if raw is None:
-            raw = _download_classic_bytes(
-                http,
-                asset.url,
-                headers,
-                expected_size=getattr(asset, 'file_size', None),
-                retries=retries,
-                backoff_base=backoff_base,
-                sleep_fn=sleep_fn,
-            )
+        raw = _download_classic_bytes(
+            http,
+            asset.url,
+            headers,
+            expected_size=getattr(asset, 'file_size', None),
+            retries=retries,
+            backoff_base=backoff_base,
+            sleep_fn=sleep_fn,
+        )
         chunk_report = None
         if verify_chunks:
             chunk_report = verify_classic_chunks(
@@ -1121,17 +659,12 @@ def download_and_decrypt_classic(
                 )
         plaintext, dec_stats = decrypt_classic_mp4(raw, keys_by_track, patch_boxes=patch_boxes)
         part.write_bytes(plaintext)
-        if fsync:
-            with part.open('r+b') as _fsync_handle:
-                os.fsync(_fsync_handle.fileno())
         apply_meta = metadata is not None and not metadata.is_empty()
-        if apply_meta or faststart or progressive:
+        if apply_meta or faststart:
             finalize_m4a_file(
                 part,
                 metadata=metadata if apply_meta else None,
                 faststart=faststart,
-                progressive=progressive,
-                fsync=fsync,
             )
         _commit_part(part, target, overwrite=overwrite)
     except BaseException:
@@ -1144,30 +677,25 @@ def download_and_decrypt_classic(
         'total_bytes': target.stat().st_size,
         'chunk_verification': chunk_report,
         'faststart': bool(faststart),
-        'progressive': bool(progressive),
         'metadata_applied': bool(apply_meta),
     }
     return target, info
 
 
-def resolve_muxer(value: str) -> str:
-    """Map a CLI/config muxer value to an internal backend.
-
-    ``none`` and ``python`` select the pure-Python muxer; ``ffmpeg`` selects the
-    legacy ffmpeg stream-copy backend; ``auto`` prefers the pure-Python muxer and
-    falls back to ffmpeg on failure. Unknown values raise :class:`ConfigError`.
-    """
-    token = str(value or 'none').strip().lower()
-    if token in ('', 'none', 'python', 'py'):
-        return 'python'
-    if token == 'ffmpeg':
-        return 'ffmpeg'
-    if token == 'auto':
-        return 'auto'
-    raise ConfigError('unsupported muxer', muxer=value)
-
-def _mux_av_tracks_ffmpeg(video_path, audio_path, part: Path, *, faststart: bool, ffmpeg_bin: str) -> None:
-    """Legacy ffmpeg stream-copy mux into the given part path (fallback path)."""
+def mux_av_tracks(
+    video_path,
+    audio_path,
+    out_path,
+    *,
+    overwrite: bool = False,
+    faststart: bool = True,
+    ffmpeg_bin: str = 'ffmpeg',
+) -> Path:
+    """Remux separate decrypted video and audio MP4 tracks into one container via ffmpeg stream copy."""
+    target = Path(out_path)
+    _check_output_target(target, overwrite=overwrite)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    part = part_path_for(target)
     cmd = [
         ffmpeg_bin,
         '-y',
@@ -1192,53 +720,13 @@ def _mux_av_tracks_ffmpeg(video_path, audio_path, part: Path, *, faststart: bool
     except FileNotFoundError as exc:
         raise MediaError('ffmpeg is required to mux dual-track HLS media', binary=ffmpeg_bin) from exc
     if proc.returncode != 0:
+        _cleanup_part(part)
         raise MediaError(
             'ffmpeg failed while muxing video and audio tracks',
             returncode=proc.returncode,
             stderr=(proc.stderr or '').strip()[:400],
         )
-
-
-def mux_av_tracks(
-    video_path,
-    audio_path,
-    out_path,
-    *,
-    overwrite: bool = False,
-    faststart: bool = True,
-    muxer: str = 'python',
-    ffmpeg_bin: str = 'ffmpeg',
-) -> Path:
-    """Remux separate decrypted video and audio MP4 tracks into one container.
-
-    ``muxer='python'`` (default) uses the pure-Python fragmented muxer from
-    :mod:`hiro.mux`; ``muxer='ffmpeg'`` keeps the legacy ffmpeg stream-copy path
-    as a fallback for unusual codecs.
-    """
-    target = Path(out_path)
-    _check_output_target(target, overwrite=overwrite)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    part = part_path_for(target)
     try:
-        backend = resolve_muxer(muxer)
-        if backend == 'ffmpeg':
-            _mux_av_tracks_ffmpeg(video_path, audio_path, part, faststart=faststart, ffmpeg_bin=ffmpeg_bin)
-        elif backend == 'python':
-            from .mux import mux_av_fmp4_files
-
-            mux_av_fmp4_files(video_path, audio_path, part)
-        else:  # 'auto': pure-Python first, ffmpeg fallback
-            try:
-                from .mux import mux_av_fmp4_files
-
-                mux_av_fmp4_files(video_path, audio_path, part)
-            except BaseException as python_exc:
-                _log.warning(
-                    'pure-Python muxer failed (%s: %s); retrying with ffmpeg',
-                    type(python_exc).__name__, python_exc,
-                )
-                _cleanup_part(part)
-                _mux_av_tracks_ffmpeg(video_path, audio_path, part, faststart=faststart, ffmpeg_bin=ffmpeg_bin)
         _commit_part(part, target, overwrite=overwrite)
     except BaseException:
         _cleanup_part(part)
@@ -1261,15 +749,12 @@ def download_and_decrypt_dual_hls(
     video_keys_by_uri: dict | None = None,
     audio_keys_by_uri: dict | None = None,
     headers: dict | None = None,
-    video_headers: dict | None = None,
-    audio_headers: dict | None = None,
     overwrite: bool = False,
     faststart: bool = True,
     concurrency: int = DEFAULT_CONCURRENCY,
     segment_retries: int = DEFAULT_SEGMENT_RETRIES,
     segment_backoff: float = DEFAULT_SEGMENT_BACKOFF,
     ffmpeg_bin: str = 'ffmpeg',
-    muxer: str = 'python',
     sleep_fn=time.sleep,
 ) -> tuple[Path, dict]:
     """Download and decrypt separate HLS video and audio tracks with cbcs, then mux into one MP4."""
@@ -1287,7 +772,7 @@ def download_and_decrypt_dual_hls(
             video_iv or b'',
             video_base_url,
             video_tmp,
-            headers=headers if video_headers is None else video_headers,
+            headers=headers,
             keys_by_uri=video_keys_by_uri,
             overwrite=True,
             faststart=False,
@@ -1303,7 +788,7 @@ def download_and_decrypt_dual_hls(
             audio_iv or b'',
             audio_base_url,
             audio_tmp,
-            headers=headers if audio_headers is None else audio_headers,
+            headers=headers,
             keys_by_uri=audio_keys_by_uri,
             overwrite=True,
             faststart=False,
@@ -1318,7 +803,6 @@ def download_and_decrypt_dual_hls(
             target,
             overwrite=overwrite,
             faststart=faststart,
-            muxer=muxer,
             ffmpeg_bin=ffmpeg_bin,
         )
         video_bytes = video_tmp.stat().st_size
@@ -1330,6 +814,5 @@ def download_and_decrypt_dual_hls(
         'audio_bytes': audio_bytes,
         'total_bytes': target.stat().st_size,
         'faststart': bool(faststart),
-        'muxer': resolve_muxer(muxer),
     }
     return target, info

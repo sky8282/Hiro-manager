@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import re
 from dataclasses import dataclass
 
 from .errors import IdentityError
@@ -32,13 +31,6 @@ def android_id_from_username(username: str) -> str:
         h ^= byte
         h = (h * FNV1A64_PRIME) & MASK64
     return format(h, '016x')
-
-
-def f2_from_android_id(android_id: str) -> str:
-    """Derive a deterministic per-device 14-character lowercase hex ``f2`` segment from ``android_id``."""
-    if not android_id:
-        raise IdentityError('android_id must not be empty')
-    return hashlib.sha1(('hiro:guid-f2:v1:' + android_id).encode('utf-8')).hexdigest()[:SEGMENT_LEN]
 
 
 def f4_from_android_id(android_id: str) -> str:
@@ -118,11 +110,9 @@ def build_identity(android_id: str, f2: str = ZERO_SEGMENT, origin: str = 'deriv
     return DeviceIdentity(android_id=android_id, guid=guid, device_id=device_id, origin=origin)
 
 
-def identity_from_username(username: str, f2: str | None = None) -> DeviceIdentity:
+def identity_from_username(username: str, f2: str = ZERO_SEGMENT) -> DeviceIdentity:
     """Derive a complete ``DeviceIdentity`` from an account ``username``."""
-    android_id = android_id_from_username(username)
-    resolved_f2 = f2_from_android_id(android_id) if f2 is None else f2
-    return build_identity(android_id, f2=resolved_f2, origin='username')
+    return build_identity(android_id_from_username(username), f2=f2, origin='username')
 
 
 STORE_GUID_LEN = 12
@@ -152,59 +142,3 @@ def hardware_hash_from_android_id(android_id: str) -> bytes:
     if not android_id:
         raise IdentityError('android_id must not be empty')
     return hashlib.sha1(('hiro:hardware:v1:' + android_id).encode('utf-8')).digest()
-
-# A rotating table of real Android handsets. Each entry carries the Android
-# release, an authentic build id, and Apple's AMS Android Music device type
-# token (`dt:66`, matching 0x42 in sbsync TLV #2 and SAP device_type=66).
-# Apple binds session cookies and subPlaybackDispatch/subtool validation to
-# `dt:66`; non-66 tokens trigger HTTP 401 or 5113 (MZFairplay.subtoolRefreshBagError_message).
-ANDROID_DEVICE_MODELS: tuple[tuple[str, str, str, str], ...] = (
-    ('Pixel 7', '13', 'TQ3A.230805.001', '66'),
-    ('Pixel 8', '14', 'UQ1A.240205.004', '66'),
-    ('Pixel 8 Pro', '14', 'UQ1A.240205.004', '66'),
-    ('SM-S918B', '14', 'UP1A.231005.007', '66'),
-    ('SM-G991B', '13', 'TP1A.220624.014', '66'),
-    ('22081212C', '13', 'TP1A.220624.014', '66'),
-    ('V2134A', '13', 'TP1A.220624.014', '66'),
-    ('SM-A536B', '14', 'UP1A.231005.007', '66'),
-    ('moto g84 5G', '14', 'U1SMS34.102-13-6', '66'),
-    ('CPH2451', '13', 'TP1A.220905.001', '66'),
-)
-
-ANDROID_UA_SALT = 'hiro:ua-model:v1:'
-_ANDROID_UA_DT_RE = re.compile(r'^(Music/\S+\s+Android/.*)\(dt:(?!66\))\d+\)$')
-
-
-def normalize_android_user_agent(user_agent: str) -> str:
-    """Rewrite legacy persisted Android Music UAs carrying dt!=66 back to dt:66."""
-    if not user_agent:
-        return user_agent
-    stripped = user_agent.strip()
-    if not stripped:
-        return user_agent
-    return _ANDROID_UA_DT_RE.sub(r'\1(dt:66)', stripped)
-
-
-def android_device_model(android_id: str) -> tuple[str, str, str, str]:
-    """Return the ``(model, os_version, build, dt)`` chosen deterministically for ``android_id``."""
-    index = int(hashlib.sha1((ANDROID_UA_SALT + (android_id or '')).encode('utf-8')).hexdigest(), 16)
-    return ANDROID_DEVICE_MODELS[index % len(ANDROID_DEVICE_MODELS)]
-
-
-def android_user_agent(android_id: str) -> str:
-    """Build the per-device AMS store User-Agent for ``android_id``."""
-    model, os_version, build, dt = android_device_model(android_id)
-    return ('Music/6.0 Android/' + os_version + ' model/' + model
-            + ' build/' + build + ' (dt:' + dt + ')')
-
-
-def android_client_info(android_id: str) -> str:
-    """Build the per-device AuthKit ``X-MMe-Client-Info`` string for ``android_id``."""
-    model, os_version, build, _dt = android_device_model(android_id)
-    return (
-        '<' + model + '> <Android;' + os_version + ';' + build + '> '
-        '<com.apple.AuthKit/1 (com.apple.android.music/6.0)>'
-    )
-
-
-

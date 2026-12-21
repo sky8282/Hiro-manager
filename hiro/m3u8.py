@@ -5,139 +5,12 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from .errors import ConfigError, PlaylistError
+from .errors import PlaylistError
 
 ATTR_RE = re.compile(r'([A-Z0-9-]+)=("[^"]*"|[^,]*)')
 
 QUALITIES = ('alac', 'hi-res', 'atmos', 'ac3', 'aac', 'auto')
 VIDEO_QUALITIES = ('best', '4k', '2160p', '1080p', '720p', '480p', 'sd')
-
-ALAC_GROUP_RE = re.compile(r'audio-alac-(?:stereo-)?([0-9]+(?:[.][0-9]+)?)-(16|20|24|32)', re.IGNORECASE)
-
-
-def parse_alac_audio_group(audio_group: str) -> tuple[int, int] | None:
-    '''Parse an ``audio-alac-*`` HLS group into ``(sample_rate, bit_depth)``.
-
-    Handles kHz tokens such as ``44``/``44.1``/``48``/``96`` as well as fully
-    spelled rates such as ``44100``; returns ``None`` for any group that does
-    not match the ALAC layout or whose rate falls outside the supported
-    8 kHz-384 kHz range.
-    '''
-    if not isinstance(audio_group, str):
-        return None
-    match = ALAC_GROUP_RE.fullmatch(audio_group)
-    if match is None:
-        return None
-    number = float(match.group(1))
-    if number == 44:
-        number = 44.1
-    sample_rate = round(number * 1000) if number < 1000 else int(number)
-    if not 8000 <= sample_rate <= 384000:
-        return None
-    return sample_rate, int(match.group(2))
-
-
-AUDIO_GROUP_PREFIX = 'audio-'
-
-_AUDIO_GROUP_EXAMPLES = (
-    'audio-alac-stereo-192000-24',
-    'audio-HE-stereo-64',
-    'audio-atmos-256',
-    'audio-stereo-256',
-)
-_AUDIO_KEYWORD_TOKENS = frozenset({
-    'alac', 'aac', 'he', 'he2', 'heaac', 'atmos', 'ac3', 'ec3', 'eac3',
-    'mp3', 'opus', 'flac', 'lpcm', 'pcm', 'dolby',
-    'mono', 'stereo', 'binaural', 'downmix', '2ch', '6ch', '8ch', '5.1', '7.1',
-})
-_AUDIO_DEPTH_TOKENS = frozenset({16.0, 20.0, 24.0, 32.0})
-_AUDIO_KHZ_RATES = frozenset({32.0, 44.0, 44.1, 48.0, 88.0, 96.0, 176.0, 192.0})
-
-
-def is_audio_group_quality(value: str) -> bool:
-    """Return True when value is an audio-* HLS GROUP-ID rather than a tier alias."""
-    return isinstance(value, str) and value.strip().lower().startswith(AUDIO_GROUP_PREFIX)
-
-
-def _as_audio_number(token: str) -> float | None:
-    try:
-        return float(token)
-    except (TypeError, ValueError):
-        return None
-
-
-def _has_later_depth_token(tokens: list[str], start: int) -> bool:
-    for token in tokens[start:]:
-        number = _as_audio_number(token)
-        if number is not None and number in _AUDIO_DEPTH_TOKENS:
-            return True
-    return False
-
-
-def validate_audio_group_name(group: str) -> str:
-    """Validate an HLS audio-* GROUP-ID, returning it unchanged.
-
-    Accepts the concrete EXT-X-MEDIA group shapes used by the store
-    (audio-alac-..., audio-HE[-stereo]-<kbps>, audio-atmos-<kbps>,
-    audio-stereo-<kbps> and similar) and enforces the numeric
-    sample-rate / bit-depth / bitrate ranges. A malformed or out-of-range
-    group raises ConfigError listing the accepted example forms.
-    """
-    if not isinstance(group, str) or not group.strip():
-        raise ConfigError('empty audio group name', group=group, examples=list(_AUDIO_GROUP_EXAMPLES))
-    name = group.strip()
-    low = name.lower()
-    if not low.startswith(AUDIO_GROUP_PREFIX):
-        raise ConfigError(
-            'audio group name must start with "audio-"',
-            group=name,
-            examples=list(_AUDIO_GROUP_EXAMPLES),
-        )
-    if low.startswith('audio-alac'):
-        if parse_alac_audio_group(name) is None:
-            raise ConfigError(
-                'invalid ALAC audio group (expected audio-alac-(stereo-)?<rate>-<16|20|24|32>)',
-                group=name,
-                examples=list(_AUDIO_GROUP_EXAMPLES),
-            )
-        return name
-    body = name[len(AUDIO_GROUP_PREFIX):]
-    tokens = body.split('-')
-    if not body or any(not token for token in tokens):
-        raise ConfigError('invalid audio group syntax', group=name, examples=list(_AUDIO_GROUP_EXAMPLES))
-    saw_numeric = False
-    saw_rate = False
-    for index, token in enumerate(tokens):
-        if token.lower() in _AUDIO_KEYWORD_TOKENS:
-            continue
-        number = _as_audio_number(token)
-        if number is None:
-            raise ConfigError(
-                f'unknown audio group token {token!r}',
-                group=name,
-                token=token,
-                examples=list(_AUDIO_GROUP_EXAMPLES),
-            )
-        saw_numeric = True
-        if saw_rate and number in _AUDIO_DEPTH_TOKENS:
-            continue
-        if number >= 1000:
-            if not 8000 <= number <= 384000:
-                raise ConfigError('audio group sample rate out of range (8 kHz-384 kHz)', group=name, value=number)
-            saw_rate = True
-            continue
-        if number in _AUDIO_KHZ_RATES and _has_later_depth_token(tokens, index + 1):
-            if not 8000 <= number * 1000 <= 384000:
-                raise ConfigError('audio group sample rate out of range (8 kHz-384 kHz)', group=name, value=number)
-            saw_rate = True
-            continue
-        if saw_rate:
-            raise ConfigError('audio group bit depth must be 16/20/24/32', group=name, value=number)
-        if not 8 <= number <= 1536:
-            raise ConfigError('audio group bitrate out of range (8-1536 kbps)', group=name, value=number)
-    if not saw_numeric:
-        raise ConfigError('audio group name must carry a rate/bitrate/depth token', group=name, examples=list(_AUDIO_GROUP_EXAMPLES))
-    return name
 
 
 def _attrs(line: str, tag: str) -> dict:
@@ -169,7 +42,6 @@ class MediaRendition:
     channels: str = ''
     default: bool = False
     autoselect: bool = False
-    forced: bool = False
     characteristics: str = ''
     stable_id: str = ''
 
@@ -177,20 +49,6 @@ class MediaRendition:
     def is_audio(self) -> bool:
         """Return ``True`` if this rendition declares ``TYPE=AUDIO``."""
         return self.media_type.upper() == 'AUDIO'
-
-    @property
-    def is_subtitles(self) -> bool:
-        """Return ``True`` if this rendition declares ``TYPE=SUBTITLES``."""
-        return self.media_type.upper() == 'SUBTITLES'
-
-    @property
-    def is_spatial_downmix(self) -> bool:
-        """Return ``True`` if this rendition is an Atmos binaural or downmix render."""
-        tokens = set(self.group_id.lower().split('-'))
-        if 'downmix' in tokens or 'binaural' in tokens:
-            return True
-        chan_parts = {part.strip().upper() for part in self.channels.split('/')}
-        return bool(chan_parts & {'DOWNMIX', 'BINAURAL'})
 
     @property
     def bitrate_hint(self) -> int:
@@ -215,7 +73,6 @@ class Variant:
     video_range: str = ''
     average_bandwidth: int = 0
     frame_rate: str = ''
-    subtitles: str = ''
 
     @property
     def width(self) -> int:
@@ -254,9 +111,6 @@ class Variant:
     @property
     def sample_rate(self) -> int:
         """Parse the audio sample rate in Hz from ``audio``, or return ``0``."""
-        parsed = parse_alac_audio_group(self.audio)
-        if parsed is not None:
-            return parsed[0]
         parts = self.audio.split('-')
         for part in reversed(parts):
             if part.isdigit() and int(part) in (44100, 48000, 88200, 96000, 176400, 192000):
@@ -266,9 +120,6 @@ class Variant:
     @property
     def bit_depth(self) -> int:
         """Parse the audio bit depth from ``audio``, or return ``0``."""
-        parsed = parse_alac_audio_group(self.audio)
-        if parsed is not None:
-            return parsed[1]
         parts = self.audio.split('-')
         for part in reversed(parts):
             if part.isdigit() and int(part) in (16, 24, 32):
@@ -294,16 +145,6 @@ class Variant:
     def is_aac(self) -> bool:
         """Return ``True`` if the variant uses an AAC (``mp4a``) codec."""
         return 'mp4a' in self.codecs
-
-    @property
-    def is_downmix(self) -> bool:
-        """Return ``True`` if the variant targets an Atmos downmix audio group."""
-        return 'downmix' in self.audio.lower().split('-')
-
-    @property
-    def is_binaural(self) -> bool:
-        """Return ``True`` if the variant targets a binaural audio group."""
-        return 'binaural' in self.audio.lower().split('-')
 
     def describe(self) -> str:
         """Return a human-readable summary string for this stream variant."""
@@ -344,8 +185,6 @@ class MasterPlaylist:
 
     def by_quality(self, quality: str, *, alac_max: int = 192000) -> Variant | None:
         """Select the best matching ``Variant`` for ``quality`` within ceiling limits."""
-        if is_audio_group_quality(quality):
-            return self.select_audio_group(quality)
         if quality not in QUALITIES:
             raise PlaylistError('unknown quality', quality=quality)
         if quality == 'auto':
@@ -374,50 +213,11 @@ class MasterPlaylist:
         candidates = [v for v in self.variants if v.is_aac]
         if not candidates:
             return None
-        standard = [v for v in candidates if not self._is_spatial_aac_variant(v)]
-        pool = standard or candidates
-        return max(pool, key=lambda v: v.bandwidth)
+        return max(candidates, key=lambda v: v.bandwidth)
 
-    def _is_spatial_aac_variant(self, variant: Variant) -> bool:
-        if variant.is_downmix or variant.is_binaural:
-            return True
-        if variant.audio:
-            for rendition in self.media:
-                if rendition.is_audio and rendition.group_id == variant.audio and rendition.is_spatial_downmix:
-                    return True
-        return False
-
-    def select_audio_group(self, group_id: str) -> Variant:
-        """Return the Variant whose AUDIO attribute exactly matches group_id.
-
-        Raises PlaylistError listing the group ids present in the master
-        playlist when no variant references the requested GROUP-ID (no silent
-        fallback to a different tier).
-        """
-        target = group_id.strip()
-        matches = [v for v in self.variants if v.audio == target]
-        if not matches:
-            available: list[str] = []
-            for variant in self.variants:
-                if variant.audio and variant.audio not in available:
-                    available.append(variant.audio)
-            for rendition in self.media:
-                if rendition.is_audio and rendition.group_id and rendition.group_id not in available:
-                    available.append(rendition.group_id)
-            raise PlaylistError('unknown audio group', group=target, available=available)
-        audio_only = [v for v in matches if not v.is_video]
-        pool = audio_only or matches
-        return max(pool, key=lambda v: (v.bandwidth, v.sample_rate))
     def audio_renditions(self, group_id: str | None = None) -> tuple[MediaRendition, ...]:
         """Return independent ``#EXT-X-MEDIA`` audio renditions, optionally filtered by ``group_id``."""
         items = [r for r in self.media if r.is_audio and r.uri]
-        if group_id is not None:
-            items = [r for r in items if r.group_id == group_id]
-        return tuple(items)
-
-    def subtitle_renditions(self, group_id: str | None = None) -> tuple[MediaRendition, ...]:
-        """Return independent ``#EXT-X-MEDIA`` subtitle renditions, optionally filtered by ``group_id``."""
-        items = [r for r in self.media if r.is_subtitles and r.uri]
         if group_id is not None:
             items = [r for r in items if r.group_id == group_id]
         return tuple(items)
@@ -441,21 +241,8 @@ class MasterPlaylist:
             candidates = [v for v in videos if v.height <= 1080]
         elif tier == '720p':
             candidates = [v for v in videos if v.height <= 720]
-        elif tier == '480p':
+        elif tier in ('480p', 'sd'):
             candidates = [v for v in videos if v.height <= 576]
-        elif tier == 'sd':
-            candidates = [v for v in videos if v.height <= 480]
-            if not candidates:
-                return None
-            return min(
-                candidates,
-                key=lambda v: (
-                    v.height,
-                    v.width,
-                    0 if v.is_avc else 1,
-                    v.bandwidth,
-                ),
-            )
         else:
             candidates = videos
         if not candidates:
@@ -484,7 +271,7 @@ class MasterPlaylist:
             return None
         return max(
             all_audio,
-            key=lambda r: (0 if r.is_spatial_downmix else 1, r.bitrate_hint, 1 if r.default else 0, 1 if r.autoselect else 0),
+            key=lambda r: (r.bitrate_hint, 1 if r.default else 0, 1 if r.autoselect else 0),
         )
 
 
@@ -509,7 +296,6 @@ def parse_master(text: str) -> MasterPlaylist:
                     channels=attrs.get('CHANNELS', ''),
                     default=attrs.get('DEFAULT', '').upper() == 'YES',
                     autoselect=attrs.get('AUTOSELECT', '').upper() == 'YES',
-                    forced=attrs.get('FORCED', '').upper() == 'YES',
                     characteristics=attrs.get('CHARACTERISTICS', ''),
                     stable_id=attrs.get('STABLE-RENDITION-ID', ''),
                 )
@@ -533,7 +319,6 @@ def parse_master(text: str) -> MasterPlaylist:
                     video_range=pending.get('VIDEO-RANGE', ''),
                     average_bandwidth=int(pending.get('AVERAGE-BANDWIDTH', '0') or 0),
                     frame_rate=pending.get('FRAME-RATE', ''),
-                    subtitles=pending.get('SUBTITLES', ''),
                 )
             )
             pending = None

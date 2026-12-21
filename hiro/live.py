@@ -8,18 +8,16 @@ import json
 import plistlib
 import re
 import struct
-import threading
 import xml.etree.ElementTree as ET
-from collections import OrderedDict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
-from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+from typing import Any
+from urllib.parse import urljoin
 
 from . import ckc as ckc_mod
 from . import m3u8 as playlist_mod
 from . import spc as spc_mod
-from .errors import ConfigError, FpsError, PlaylistError
+from .errors import FpsError, PlaylistError
 from .media import TrackMetadata, detect_image_type, find_path, iter_boxes
 from .tokens import AMP_WEB, scrape_developer_token
 from .media_pipeline import write_plaintext_stream
@@ -29,22 +27,13 @@ PLAY_HOST = 'https://play.itunes.apple.com'
 FPS_URL = PLAY_HOST + '/WebObjects/MZPlay.woa/music/fps'
 FPS_CERT_URL = 'https://s.mzstatic.com/skdtool_2021_certbundle.bin'
 WEBPLAYBACK_URL = 'https://play.music.apple.com/WebObjects/MZPlay.woa/wa/webPlayback'
-WEBPLAYBACK_LICENSE_URL = PLAY_HOST + '/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense'
 AMP_TOKEN_URL = PLAY_HOST + '/WebObjects/MZPlay.woa/wa/createMusicToken'
 AMP_API_HOST = 'https://amp-api.music.apple.com'
 AMP_CATALOG_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/%(collection)s/%(resource_id)s'
 AMP_SONG_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/songs/%(adam_id)s'
 AMP_LYRICS_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/songs/%(adam_id)s/lyrics'
-AMP_ARTIST_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/artists/%(resource_id)s'
-AMP_ARTIST_ALBUMS_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/artists/%(resource_id)s/albums'
-AMP_ARTIST_SONGS_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/artists/%(resource_id)s/songs'
-AMP_ISRC_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/songs'
-DEFAULT_ARTWORK_SIZE = 5000
-DEFAULT_ARTWORK_FORMAT = 'jpg'
-ARTWORK_FORMATS: tuple[str, ...] = ('jpg', 'png')
-_ARTWORK_FORMAT_ALIASES: dict[str, str] = {'jpg': 'jpg', 'jpeg': 'jpg', 'png': 'png'}
+DEFAULT_ARTWORK_SIZE = 600
 _LOOKUP_ARTWORK_DIM_RE = re.compile(r'/\d+x\d+([a-zA-Z0-9._-]+)$')
-_ARTWORK_EXT_RE = re.compile(r'\.(?:jpe?g|png|webp)$', re.IGNORECASE)
 ITUNES_LOOKUP_URL = 'https://itunes.apple.com/lookup?id=%(resource_id)s&entity=song&country=%(storefront)s'
 SF_API_TOKEN_URL = ('https://sf-api-token-service.itunes.apple.com'
                      '/apiToken?clientId=%(client)s&version=%(version)d')
@@ -81,69 +70,9 @@ STOREFRONT_COUNTRY_CODES: dict[str, str] = {
     '143466': 'kr',
     '143467': 'in',
     '143468': 'mx',
-    '143469': 'ru',
     '143470': 'tw',
-    '143471': 'vn',
-    '143472': 'za',
-    '143473': 'my',
-    '143474': 'ph',
-    '143475': 'th',
-    '143476': 'id',
-    '143478': 'pl',
-    '143479': 'sa',
-    '143480': 'tr',
-    '143481': 'ae',
-    '143482': 'hu',
-    '143483': 'cl',
-    '143489': 'cz',
-    '143491': 'il',
-    '143492': 'ua',
-    '143501': 'co',
     '143503': 'br',
-    '143505': 'ar',
-    '143507': 'pe',
-    '143515': 'mo',
-    '143516': 'eg',
-    '143561': 'ng',
 }
-
-
-def _parse_int_id(value: str | int | None) -> int:
-    if isinstance(value, bool) or value is None:
-        return 0
-    if isinstance(value, int):
-        return value if value > 0 else 0
-    text = str(value).strip()
-    if text.isdigit():
-        num = int(text)
-        return num if num > 0 else 0
-    return 0
-
-
-def _content_rating_to_advisory(value: str | int | None) -> int:
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value if value in (1, 2) else 0
-    text = str(value or '').strip().lower()
-    if text in ('explicit', '1'):
-        return 1
-    if text in ('clean', 'cleaned', '2'):
-        return 2
-    return 0
-
-
-def _normalize_content_rating(value: object) -> str:
-    if isinstance(value, int) and not isinstance(value, bool):
-        if value == 1:
-            return 'explicit'
-        if value == 2:
-            return 'clean'
-        return ''
-    text = str(value or '').strip().lower()
-    if text in ('explicit', '1'):
-        return 'explicit'
-    if text in ('clean', 'cleaned', '2'):
-        return 'clean'
-    return ''
 
 
 @dataclass(frozen=True)
@@ -171,28 +100,11 @@ class CatalogTrack:
     duration_ms: int | None = None
     sample_rate: int | None = None
     bit_rate: int | None = None
-    playlist_index: int | None = None
-    copyright: str = ''
-    record_label: str = ''
-    upc: str = ''
-    content_rating: str = ''
-    album_id: str = ''
-    artist_id: str = ''
-    composer_id: str = ''
-    genre_id: str = ''
-    storefront_id: str = ''
-    album_release_date: str = ''
-    artists: tuple[str, ...] = ()
-    album_artists: tuple[str, ...] = ()
-    is_compilation: bool = False
-    is_apple_digital_master: bool = False
-    album_content_rating: str | None = None
-    album_is_apple_digital_master: bool | None = None
 
     @property
     def year(self) -> str:
-        """Return the four-digit release year parsed from album/track release_date, or ``""``."""
-        raw = (self.album_release_date or self.release_date or '').strip()
+        """Return the four-digit release year parsed from ``release_date``, or ``""``."""
+        raw = (self.release_date or '').strip()
         if len(raw) >= 4 and raw[:4].isdigit():
             return raw[:4]
         return ''
@@ -204,46 +116,23 @@ class CatalogTrack:
         artwork_mime: str = '',
         lyrics: str = '',
     ) -> TrackMetadata:
-        """Convert this catalog entry into an AMDL-aligned ``TrackMetadata`` tag payload."""
-        raw_album_artist = self.album_artist or self.artist
-        date_value = self.album_release_date or self.release_date
+        """Convert this catalog entry into a ``TrackMetadata`` tag payload."""
         return TrackMetadata(
             title=self.title,
             artist=self.artist,
             album=self.album,
-            album_artist=raw_album_artist,
+            album_artist=self.album_artist or self.artist,
             track_number=self.track_number,
             track_total=self.track_total,
             disc_number=self.disc_number,
             disc_total=self.disc_total,
             year=self.year,
-            release_date=date_value,
+            release_date=self.release_date,
             genre=self.genre,
             composer=self.composer,
             lyrics=lyrics,
             artwork=artwork,
             artwork_mime=artwork_mime,
-            sort_title=self.title,
-            sort_artist=self.artist,
-            sort_album=self.album,
-            sort_album_artist=raw_album_artist,
-            sort_composer=self.composer,
-            copyright=self.copyright,
-            publisher=self.record_label,
-            performer=self.artist,
-            release_time=self.release_date,
-            upc=self.upc,
-            isrc=self.isrc,
-            artists=self.artists,
-            album_artists=self.album_artists,
-            compilation=bool(self.is_compilation),
-            rating=_content_rating_to_advisory(self.content_rating),
-            catalog_id=_parse_int_id(self.adam_id),
-            playlist_id=_parse_int_id(self.album_id),
-            artist_id=_parse_int_id(self.artist_id),
-            composer_id=_parse_int_id(self.composer_id),
-            genre_id=_parse_int_id(self.genre_id),
-            storefront_id=_parse_int_id(self.storefront_id),
         )
 
     def to_dict(self) -> dict:
@@ -263,8 +152,6 @@ class CatalogTrack:
             data['album_artist'] = self.album_artist
         if self.release_date:
             data['release_date'] = self.release_date
-        if self.album_release_date:
-            data['album_release_date'] = self.album_release_date
         if self.genre:
             data['genre'] = self.genre
         if self.composer:
@@ -279,30 +166,12 @@ class CatalogTrack:
             data['has_lyrics'] = True
         if self.isrc:
             data['isrc'] = self.isrc
-        if self.copyright:
-            data['copyright'] = self.copyright
-        if self.record_label:
-            data['record_label'] = self.record_label
-        if self.upc:
-            data['upc'] = self.upc
-        if self.content_rating:
-            data['content_rating'] = self.content_rating
-        if self.album_id:
-            data['album_id'] = self.album_id
-        if self.artist_id:
-            data['artist_id'] = self.artist_id
-        if self.is_compilation:
-            data['is_compilation'] = True
-        if self.is_apple_digital_master:
-            data['is_apple_digital_master'] = True
         if self.duration_ms is not None:
             data['duration_ms'] = self.duration_ms
         if self.sample_rate is not None:
             data['sample_rate'] = self.sample_rate
         if self.bit_rate is not None:
             data['bit_rate'] = self.bit_rate
-        if self.playlist_index is not None:
-            data['playlist_index'] = self.playlist_index
         return data
 
 
@@ -316,9 +185,6 @@ class CatalogCollection:
     title: str
     tracks: tuple[CatalogTrack, ...]
     source: str
-    artwork_url: str = ''
-    artwork_width: int = 0
-    artwork_height: int = 0
 
     def to_dict(self) -> dict:
         """Serialize collection metadata and track count into a summary dictionary."""
@@ -329,7 +195,6 @@ class CatalogCollection:
             'title': self.title,
             'catalog_source': self.source,
             'total_tracks': len(self.tracks),
-            **({'artwork_url': self.artwork_url} if self.artwork_url else {}),
         }
 
 
@@ -341,8 +206,6 @@ class KeyMaterial:
     iv: bytes
     key_uri: str
     ckc_bytes: bytes
-    extended: bool = False
-    extended_payload: bytes | None = None
 
 
 DEFAULT_API_TOKEN_SIGNED_HEADERS: tuple[str, ...] = (
@@ -643,9 +506,9 @@ def request_developer_token(store_client, session, http) -> str:
         return request_api_token(store_client, session)
     except Exception:
         return scrape_developer_token(http)
-def request_webplayback_manifest(http, developer_token: str, media_user_token: str, adam_id: str,
-                                 user_agent: str) -> dict:
-    """Request webPlayback and normalize song/video HLS manifest details."""
+def request_master_playlist(http, developer_token: str, media_user_token: str, adam_id: str,
+                            user_agent: str) -> str:
+    """Request the HLS master playlist URL for ``adam_id`` from the playback endpoint."""
     body = json.dumps({'salableAdamId': str(adam_id)}).encode()
     headers = {
         'Authorization': 'Bearer ' + developer_token,
@@ -659,37 +522,16 @@ def request_webplayback_manifest(http, developer_token: str, media_user_token: s
         raise PlaylistError('webPlayback HTTP %d' % response.status)
     document = _json(response.body)
     data = document.get('data') or []
-    if data:
-        attributes = data[0].get('attributes') or {}
-        hls = attributes.get('hls')
-        if isinstance(hls, str) and hls:
-            return {'hls_url': hls, 'key_server_url': '', 'cert_url': '', 'document': document}
-        for asset in attributes.get('assets') or []:
-            if asset.get('flavor') == '28:ctrp256' and asset.get('URL'):
-                return {'hls_url': asset['URL'], 'key_server_url': '', 'cert_url': '', 'document': document}
-    for item in document.get('songList') or []:
-        if not isinstance(item, dict):
-            continue
-        for key in ('hls-playlist-url', 'mp-hls-playlist-url'):
-            value = item.get(key)
-            if isinstance(value, str) and value.strip():
-                return {
-                    'hls_url': value.strip(),
-                    'key_server_url': str(item.get('hls-key-server-url') or '').strip(),
-                    'cert_url': str(item.get('hls-key-cert-url') or '').strip(),
-                    'document': document,
-                }
     if not data:
         raise PlaylistError('webPlayback returned no items')
+    attributes = data[0].get('attributes') or {}
+    hls = attributes.get('hls')
+    if isinstance(hls, str) and hls:
+        return hls
+    for asset in attributes.get('assets') or []:
+        if asset.get('flavor') == '28:ctrp256' and asset.get('URL'):
+            return asset['URL']
     raise PlaylistError('webPlayback returned neither hls nor a known asset flavor')
-
-
-def request_master_playlist(http, developer_token: str, media_user_token: str, adam_id: str,
-                            user_agent: str) -> str:
-    """Request the HLS master playlist URL for ``adam_id`` from the playback endpoint."""
-    return request_webplayback_manifest(
-        http, developer_token, media_user_token, adam_id, user_agent,
-    )['hls_url']
 
 
 def select_variant(http, master_url: str, quality: str, headers: dict | None = None,
@@ -1027,49 +869,6 @@ def storefront_country_code(storefront: str | None, fallback: str = 'us') -> str
     return fallback
 
 
-_STOREFRONT_PRIMARY_LANGUAGE: dict[str, str] = {
-    'us': 'en-US', 'gb': 'en-GB', 'au': 'en-AU', 'ca': 'en-CA', 'nz': 'en-NZ', 'ie': 'en-IE',
-    'fr': 'fr-FR', 'de': 'de-DE', 'at': 'de-AT', 'ch': 'de-CH', 'it': 'it-IT', 'es': 'es-ES',
-    'pt': 'pt-PT', 'br': 'pt-BR', 'nl': 'nl-NL', 'be': 'nl-BE', 'lu': 'fr-LU', 'fi': 'fi-FI',
-    'se': 'sv-SE', 'no': 'nb-NO', 'dk': 'da-DK', 'gr': 'el-GR', 'jp': 'ja-JP', 'hk': 'zh-HK',
-    'mo': 'zh-MO', 'tw': 'zh-TW', 'cn': 'zh-CN', 'kr': 'ko-KR', 'sg': 'en-SG', 'in': 'en-IN',
-    'mx': 'es-MX', 'tr': 'tr-TR', 'ru': 'ru-RU', 'vn': 'vi-VN', 'za': 'en-ZA', 'my': 'ms-MY',
-    'ph': 'en-PH', 'th': 'th-TH', 'id': 'id-ID', 'pl': 'pl-PL', 'sa': 'ar-SA', 'ae': 'ar-AE',
-    'hu': 'hu-HU', 'cl': 'es-CL', 'cz': 'cs-CZ', 'il': 'he-IL', 'ua': 'uk-UA', 'co': 'es-CO',
-    'ar': 'es-AR', 'pe': 'es-PE', 'eg': 'ar-EG', 'ng': 'en-NG',
-}
-
-
-def storefront_language(storefront: str | None, fallback: str = 'en-US') -> str:
-    """Return the primary catalog language for a storefront from an offline table."""
-    code = storefront_country_code(storefront, fallback='')
-    if not code:
-        return fallback
-    return _STOREFRONT_PRIMARY_LANGUAGE.get(code, fallback)
-
-
-def resolve_storefront_language(
-    storefront: str | None, fallback: str = 'en-US',
-) -> tuple[str, str | None]:
-    """Return ``(language, warning)`` for a storefront, flagging offline downgrades.
-
-    The warning is ``None`` when the storefront maps to a known language; otherwise
-    it explains the fallback so callers can surface a downgrade notice before any
-    catalog request. This keeps storefront/language validation fully offline.
-    """
-    code = storefront_country_code(storefront, fallback='')
-    if not code:
-        return fallback, (
-            f'unknown storefront {storefront!r}; falling back to language {fallback}'
-        )
-    language = _STOREFRONT_PRIMARY_LANGUAGE.get(code)
-    if language is None:
-        return fallback, (
-            f'storefront {code!r} has no offline language mapping; falling back to {fallback}'
-        )
-    return language, None
-
-
 def _as_dict(value: object) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
@@ -1078,60 +877,11 @@ def _as_list(value: object) -> list[Any]:
     return value if isinstance(value, list) else []
 
 
-def _extract_amp_artist_names(items: list[Any]) -> tuple[str, ...]:
-    names: list[str] = []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        attrs = _as_dict(item.get('attributes'))
-        name = str(attrs.get('name') or '').strip()
-        if name:
-            names.append(name)
-    return tuple(names)
-
-
-def _ensure_query_csv_tokens(url: str, tokens_by_key: Mapping[str, Sequence[str]]) -> str:
-    """Merge comma-separated query tokens (e.g. ``include=albums,artists``) into ``url``."""
-    parts = urlsplit(url)
-    query_pairs = parse_qsl(parts.query, keep_blank_values=True)
-    updated: list[tuple[str, str]] = []
-    seen_keys: set[str] = set()
-    for key, val in query_pairs:
-        if key in tokens_by_key:
-            seen_keys.add(key)
-            existing = [t.strip() for t in val.split(',') if t.strip()]
-            for token in tokens_by_key[key]:
-                if token not in existing:
-                    existing.append(token)
-            updated.append((key, ','.join(existing)))
-        else:
-            updated.append((key, val))
-    for key, tokens in tokens_by_key.items():
-        if key not in seen_keys and tokens:
-            updated.append((key, ','.join(tokens)))
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(updated, safe=','), parts.fragment))
-
-
-def _parse_amp_track_entry(
-    entry: dict,
-    *,
-    collection_attrs: dict | None = None,
-    collection_id: str = '',
-    collection_artists: tuple[str, ...] = (),
-) -> CatalogTrack | None:
+def _parse_amp_track_entry(entry: dict, *, collection_attrs: dict | None = None) -> CatalogTrack | None:
     if not isinstance(entry, dict):
         return None
     attrs = _as_dict(entry.get('attributes'))
     parent = _as_dict(collection_attrs)
-    rels = _as_dict(entry.get('relationships'))
-    albums_data = _as_list(_as_dict(rels.get('albums')).get('data'))
-    first_album = _as_dict(albums_data[0]) if albums_data else {}
-    first_album_attrs = _as_dict(first_album.get('attributes'))
-    first_album_rels = _as_dict(first_album.get('relationships'))
-    first_album_artists_data = _as_list(_as_dict(first_album_rels.get('artists')).get('data'))
-    artists_data = _as_list(_as_dict(rels.get('artists')).get('data'))
-    first_artist = _as_dict(artists_data[0]) if artists_data else {}
-
     play_params = _as_dict(attrs.get('playParams'))
     candidate_id = play_params.get('catalogId') or entry.get('id') or play_params.get('id')
     if candidate_id is None:
@@ -1141,8 +891,8 @@ def _parse_amp_track_entry(
         return None
     raw_track = attrs.get('trackNumber')
     raw_disc = attrs.get('discNumber')
-    raw_track_total = parent.get('trackCount') if parent.get('trackCount') is not None else first_album_attrs.get('trackCount')
-    raw_genres = attrs.get('genreNames') or parent.get('genreNames') or first_album_attrs.get('genreNames')
+    raw_track_total = parent.get('trackCount')
+    raw_genres = attrs.get('genreNames') or parent.get('genreNames')
     genre = ''
     if isinstance(raw_genres, list):
         for g in raw_genres:
@@ -1150,7 +900,7 @@ def _parse_amp_track_entry(
                 genre = g.strip()
                 break
     art = _as_dict(attrs.get('artwork'))
-    parent_art = _as_dict(parent.get('artwork')) or _as_dict(first_album_attrs.get('artwork'))
+    parent_art = _as_dict(parent.get('artwork'))
     if not art.get('url') and parent_art:
         art = parent_art
     art_url = str(art.get('url') or '')
@@ -1158,47 +908,16 @@ def _parse_amp_track_entry(
     raw_h = art.get('height')
     art_w = int(raw_w) if isinstance(raw_w, int) else 0
     art_h = int(raw_h) if isinstance(raw_h, int) else 0
-
-    is_compilation = bool(
-        parent.get('isCompilation')
-        if 'isCompilation' in parent
-        else first_album_attrs.get('isCompilation', False)
-    )
-    track_artists = _extract_amp_artist_names(artists_data)
-    if is_compilation:
-        album_artists: tuple[str, ...] = ()
-    elif collection_artists:
-        album_artists = tuple(collection_artists)
-    else:
-        album_artists = _extract_amp_artist_names(first_album_artists_data)
-
-    album_id = str(collection_id or first_album.get('id') or '').strip()
-    artist_id = str(first_artist.get('id') or '').strip()
-    album_release_date = str(parent.get('releaseDate') or first_album_attrs.get('releaseDate') or '')
-    copyright_text = str(parent.get('copyright') or first_album_attrs.get('copyright') or attrs.get('copyright') or '')
-    record_label = str(parent.get('recordLabel') or first_album_attrs.get('recordLabel') or attrs.get('recordLabel') or '')
-    upc = str(parent.get('upc') or first_album_attrs.get('upc') or attrs.get('upc') or '')
-    track_is_master = bool(attrs.get('isAppleDigitalMaster') or attrs.get('isMasteredForItunes'))
-    album_attrs = parent if parent else first_album_attrs
-    album_content_rating: str | None = (
-        _normalize_content_rating(album_attrs.get('contentRating')) if album_attrs else None
-    )
-    album_is_master: bool | None = (
-        bool(album_attrs.get('isMasteredForItunes') or album_attrs.get('isAppleDigitalMaster'))
-        if album_attrs
-        else None
-    )
-
     return CatalogTrack(
         adam_id=adam_id,
         title=str(attrs.get('name') or ''),
         track_number=int(raw_track) if isinstance(raw_track, int) else None,
         disc_number=int(raw_disc) if isinstance(raw_disc, int) else None,
         kind=str(entry.get('type') or 'songs'),
-        artist=str(attrs.get('artistName') or parent.get('artistName') or first_album_attrs.get('artistName') or ''),
-        album=str(attrs.get('albumName') or parent.get('name') or first_album_attrs.get('name') or ''),
-        album_artist=str(attrs.get('albumArtistName') or parent.get('artistName') or first_album_attrs.get('artistName') or attrs.get('artistName') or ''),
-        release_date=str(attrs.get('releaseDate') or parent.get('releaseDate') or first_album_attrs.get('releaseDate') or ''),
+        artist=str(attrs.get('artistName') or parent.get('artistName') or ''),
+        album=str(attrs.get('albumName') or parent.get('name') or ''),
+        album_artist=str(attrs.get('albumArtistName') or parent.get('artistName') or attrs.get('artistName') or ''),
+        release_date=str(attrs.get('releaseDate') or parent.get('releaseDate') or ''),
         genre=genre,
         composer=str(attrs.get('composerName') or ''),
         track_total=int(raw_track_total) if isinstance(raw_track_total, int) else None,
@@ -1209,19 +928,6 @@ def _parse_amp_track_entry(
         has_lyrics=bool(attrs.get('hasLyrics') or attrs.get('hasTimeSyncedLyrics')),
         isrc=str(attrs.get('isrc') or ''),
         duration_ms=_positive_int(attrs.get('durationInMillis')),
-        copyright=copyright_text,
-        record_label=record_label,
-        upc=upc,
-        content_rating=_normalize_content_rating(attrs.get('contentRating')),
-        album_id=album_id,
-        artist_id=artist_id,
-        album_release_date=album_release_date,
-        artists=track_artists,
-        album_artists=album_artists,
-        is_compilation=is_compilation,
-        is_apple_digital_master=track_is_master,
-        album_content_rating=album_content_rating,
-        album_is_apple_digital_master=album_is_master,
     )
 
 
@@ -1233,15 +939,11 @@ def fetch_amp_catalog_tracks(http, kind: str, resource_id: str, storefront: str,
     if not collection_path:
         raise PlaylistError('unsupported catalog collection kind', kind=kind)
     sf = storefront_country_code(storefront)
-    base_url = AMP_CATALOG_URL % {
+    url = AMP_CATALOG_URL % {
         'storefront': sf,
         'collection': collection_path,
         'resource_id': resource_id,
     }
-    if kind == 'album':
-        url = _ensure_query_csv_tokens(base_url, {'include': ('tracks', 'artists'), 'include[songs]': ('artists',)})
-    else:
-        url = _ensure_query_csv_tokens(base_url, {'include': ('tracks',), 'include[songs]': ('albums', 'artists')})
     headers = {
         'Authorization': 'Bearer ' + developer_token,
         'Origin': AMP_WEB,
@@ -1262,30 +964,17 @@ def fetch_amp_catalog_tracks(http, kind: str, resource_id: str, storefront: str,
     title = str(root_attrs.get('name') or '')
     relationships = _as_dict(root_item.get('relationships'))
     tracks_rel = _as_dict(relationships.get('tracks'))
-    root_album_id = str(root_item.get('id') or resource_id).strip() if kind == 'album' else ''
-    root_is_compilation = bool(root_attrs.get('isCompilation', False)) if kind == 'album' else False
-    root_album_artists = (
-        ()
-        if (kind != 'album' or root_is_compilation)
-        else _extract_amp_artist_names(_as_list(_as_dict(relationships.get('artists')).get('data')))
-    )
     tracks: list[CatalogTrack] = []
     page_items = _as_list(tracks_rel.get('data'))
     collection_fallback = root_attrs if kind == 'album' else None
     for item in page_items:
-        parsed = _parse_amp_track_entry(
-            item,
-            collection_attrs=collection_fallback,
-            collection_id=root_album_id,
-            collection_artists=root_album_artists,
-        )
+        parsed = _parse_amp_track_entry(item, collection_attrs=collection_fallback)
         if parsed is not None:
             tracks.append(parsed)
     next_path = tracks_rel.get('next')
-    page_include = {'include': ('artists',)} if kind == 'album' else {'include': ('albums', 'artists')}
     pages = 1
     while isinstance(next_path, str) and next_path and pages < max_pages:
-        next_url = _ensure_query_csv_tokens(urljoin(AMP_API_HOST + '/', next_path), page_include)
+        next_url = urljoin(AMP_API_HOST + '/', next_path)
         next_resp = http(next_url, b'', headers, 'GET')
         if next_resp.status != 200:
             raise PlaylistError('amp catalog page HTTP %d' % next_resp.status, kind=kind, id=resource_id)
@@ -1294,12 +983,7 @@ def fetch_amp_catalog_tracks(http, kind: str, resource_id: str, storefront: str,
         except Exception as exc:
             raise PlaylistError('amp catalog page returned invalid JSON', kind=kind, id=resource_id) from exc
         for item in (page_doc.get('data') or []):
-            parsed = _parse_amp_track_entry(
-                item,
-                collection_attrs=collection_fallback,
-                collection_id=root_album_id,
-                collection_artists=root_album_artists,
-            )
+            parsed = _parse_amp_track_entry(item, collection_attrs=collection_fallback)
             if parsed is not None:
                 tracks.append(parsed)
         next_path = page_doc.get('next')
@@ -1309,29 +993,25 @@ def fetch_amp_catalog_tracks(http, kind: str, resource_id: str, storefront: str,
     if kind == 'album':
         max_disc = max((t.disc_number or 0 for t in tracks), default=0)
         per_disc_max: dict[int, int] = {}
-        per_disc_count: dict[int, int] = {}
         for t in tracks:
             d = t.disc_number or 1
-            per_disc_count[d] = per_disc_count.get(d, 0) + 1
             per_disc_max[d] = max(per_disc_max.get(d, 0), t.track_number or 0)
-        for d, cnt in per_disc_count.items():
-            per_disc_max[d] = max(per_disc_max.get(d, 0), cnt)
         enriched: list[CatalogTrack] = []
         for t in tracks:
             d = t.disc_number or 1
-            if max_disc > 1:
-                tt = per_disc_max.get(d) or t.track_total or len(tracks)
-            else:
-                tt = t.track_total or per_disc_max.get(d) or len(tracks)
+            tt = t.track_total or per_disc_max.get(d) or len(tracks)
             dt = t.disc_total or (max_disc if max_disc > 0 else None)
             if tt != t.track_total or dt != t.disc_total:
-                t = replace(t, track_total=tt, disc_total=dt)
+                t = CatalogTrack(
+                    adam_id=t.adam_id, title=t.title, track_number=t.track_number,
+                    disc_number=t.disc_number, kind=t.kind, artist=t.artist,
+                    album=t.album, album_artist=t.album_artist, release_date=t.release_date,
+                    genre=t.genre, composer=t.composer, track_total=tt, disc_total=dt,
+                    artwork_url=t.artwork_url, artwork_width=t.artwork_width,
+                    artwork_height=t.artwork_height, has_lyrics=t.has_lyrics, isrc=t.isrc,
+                )
             enriched.append(t)
         tracks = enriched
-    _root_art = _as_dict(root_attrs.get('artwork'))
-    _art_url = str(_root_art.get('url') or '')
-    _raw_art_w = _root_art.get('width')
-    _raw_art_h = _root_art.get('height')
     return CatalogCollection(
         kind=kind,
         resource_id=str(resource_id),
@@ -1339,185 +1019,8 @@ def fetch_amp_catalog_tracks(http, kind: str, resource_id: str, storefront: str,
         title=title,
         tracks=tuple(tracks),
         source='amp-catalog',
-        artwork_url=_art_url,
-        artwork_width=int(_raw_art_w) if isinstance(_raw_art_w, int) else 0,
-        artwork_height=int(_raw_art_h) if isinstance(_raw_art_h, int) else 0,
     )
 
-
-def fetch_amp_artist_info(http, resource_id: str, storefront: str, developer_token: str) -> tuple[str, str]:
-    """Return ``(artist_name, artist_id)`` for an artist catalog id."""
-    sf = storefront_country_code(storefront)
-    url = AMP_ARTIST_URL % {'storefront': sf, 'resource_id': resource_id}
-    headers = {
-        'Authorization': 'Bearer ' + developer_token,
-        'Origin': AMP_WEB,
-        'Accept': 'application/json',
-    }
-    response = http(url, b'', headers, 'GET')
-    if response.status != 200:
-        raise PlaylistError('amp artist HTTP %d' % response.status, kind='artist', id=resource_id)
-    try:
-        doc = _json(response.body)
-    except Exception as exc:
-        raise PlaylistError('amp artist returned invalid JSON', kind='artist', id=resource_id) from exc
-    data = doc.get('data') if isinstance(doc, dict) else None
-    if not isinstance(data, list) or not data or not isinstance(data[0], dict):
-        raise PlaylistError('amp artist returned no artist data', kind='artist', id=resource_id)
-    attrs = _as_dict(data[0].get('attributes'))
-    name = str(attrs.get('name') or '')
-    artist_id = str(data[0].get('id') or resource_id)
-    return name, artist_id
-
-
-def _iter_amp_paged(http, url: str, headers: dict, *, kind: str, resource_id: str, max_pages: int):
-    """Yield every item across a paginated AMP catalog relationship collection."""
-    next_url: str | None = url
-    pages = 0
-    while isinstance(next_url, str) and next_url and pages < max_pages:
-        response = http(next_url, b'', headers, 'GET')
-        if response.status != 200:
-            raise PlaylistError(
-                'amp %s page HTTP %d' % (kind, response.status),
-                kind=kind, id=resource_id,
-            )
-        try:
-            doc = _json(response.body)
-        except Exception as exc:
-            raise PlaylistError('amp %s page returned invalid JSON' % kind, kind=kind, id=resource_id) from exc
-        for item in _as_list(doc.get('data') if isinstance(doc, dict) else None):
-            yield item
-        raw_next = doc.get('next') if isinstance(doc, dict) else None
-        next_url = urljoin(AMP_API_HOST + '/', raw_next) if isinstance(raw_next, str) and raw_next else None
-        pages += 1
-
-
-def fetch_amp_artist_albums(http, resource_id: str, storefront: str, developer_token: str, *, max_pages: int = 20) -> list[tuple[str, str, str]]:
-    """Return ``[(album_id, album_name, release_date)]`` for an artist, oldest first."""
-    sf = storefront_country_code(storefront)
-    url = AMP_ARTIST_ALBUMS_URL % {'storefront': sf, 'resource_id': resource_id}
-    headers = {
-        'Authorization': 'Bearer ' + developer_token,
-        'Origin': AMP_WEB,
-        'Accept': 'application/json',
-    }
-    albums: list[tuple[str, str, str]] = []
-    seen: set[str] = set()
-    for item in _iter_amp_paged(http, url, headers, kind='artist', resource_id=resource_id, max_pages=max_pages):
-        if not isinstance(item, dict):
-            continue
-        attrs = _as_dict(item.get('attributes'))
-        album_id = str(item.get('id') or _as_dict(attrs.get('playParams')).get('catalogId') or '')
-        if not album_id.isdigit() or album_id in seen:
-            continue
-        seen.add(album_id)
-        albums.append((album_id, str(attrs.get('name') or ''), str(attrs.get('releaseDate') or '')))
-    albums.sort(key=lambda row: row[2] or '9999')
-    return albums
-
-
-def fetch_amp_artist_songs(http, resource_id: str, storefront: str, developer_token: str, *, max_pages: int = 20) -> list[CatalogTrack]:
-    """Return ``CatalogTrack`` entries for an artist participating-songs catalog."""
-    sf = storefront_country_code(storefront)
-    url = _ensure_query_csv_tokens(
-        AMP_ARTIST_SONGS_URL % {'storefront': sf, 'resource_id': resource_id},
-        {'include': ('albums', 'artists')},
-    )
-    headers = {
-        'Authorization': 'Bearer ' + developer_token,
-        'Origin': AMP_WEB,
-        'Accept': 'application/json',
-    }
-    tracks: list[CatalogTrack] = []
-    seen: set[str] = set()
-    for item in _iter_amp_paged(http, url, headers, kind='artist', resource_id=resource_id, max_pages=max_pages):
-        parsed = _parse_amp_track_entry(item) if isinstance(item, dict) else None
-        if parsed is not None and parsed.adam_id not in seen:
-            seen.add(parsed.adam_id)
-            tracks.append(parsed)
-    return tracks
-
-
-def fetch_amp_artist_collection(
-    http, resource_id: str, storefront: str, developer_token: str, *,
-    include_songs: bool = False, max_albums: int = 100, max_pages: int = 20,
-) -> CatalogCollection:
-    """Resolve an artist page into an ordered collection of its albums or songs.
-
-    By default every album on the artist page is expanded through the existing album
-    catalog resolver and the tracks are concatenated in album release order. With
-    ``include_songs`` the artist's participating-songs relationship is used instead.
-    Duplicate ``adam_id`` values (e.g. a track on multiple releases) are collapsed.
-    """
-    sf = storefront_country_code(storefront)
-    artist_name, _artist_id = fetch_amp_artist_info(http, resource_id, storefront, developer_token)
-    tracks: list[CatalogTrack] = []
-    seen: set[str] = set()
-    skipped_albums = 0
-    if include_songs:
-        collected = fetch_amp_artist_songs(http, resource_id, storefront, developer_token, max_pages=max_pages)
-        source = 'amp-artist-songs'
-    else:
-        collected = []
-        albums = fetch_amp_artist_albums(http, resource_id, storefront, developer_token, max_pages=max_pages)
-        for album_id, _album_name, _release in albums[:max_albums]:
-            try:
-                album = fetch_amp_catalog_tracks(http, 'album', album_id, storefront, developer_token)
-            except Exception:  # noqa: BLE001 - skip unavailable album, keep the rest
-                skipped_albums += 1
-                continue
-            collected.extend(album.tracks)
-        source = 'amp-artist'
-    for track in collected:
-        if track.adam_id in seen:
-            continue
-        seen.add(track.adam_id)
-        tracks.append(track)
-    if not tracks:
-        raise PlaylistError(
-            'artist catalog contains no playable tracks'
-            + (f' ({skipped_albums} album(s) skipped)' if skipped_albums else ''),
-            kind='artist', id=resource_id,
-        )
-    return CatalogCollection(
-        kind='artist',
-        resource_id=str(resource_id),
-        storefront=sf,
-        title=artist_name or f'artist {resource_id}',
-        tracks=tuple(tracks),
-        source=source,
-    )
-
-
-def search_isrc(http, resource_id: str, storefront: str, developer_token: str, *, max_pages: int = 5) -> CatalogCollection:
-    """Resolve an ``isrc:<CODE>`` input via the AMP catalog ISRC filter."""
-    sf = storefront_country_code(storefront)
-    code = str(resource_id).strip().upper()
-    if code.lower().startswith('isrc:'):
-        code = code[5:]
-    url = (AMP_ISRC_URL % {'storefront': sf}) + '?filter[isrc]=' + code + '&limit=50&include=albums,artists'
-    headers = {
-        'Authorization': 'Bearer ' + developer_token,
-        'Origin': AMP_WEB,
-        'Accept': 'application/json',
-    }
-    tracks: list[CatalogTrack] = []
-    seen: set[str] = set()
-    for item in _iter_amp_paged(http, url, headers, kind='isrc', resource_id=code, max_pages=max_pages):
-        parsed = _parse_amp_track_entry(item) if isinstance(item, dict) else None
-        if parsed is not None and parsed.adam_id not in seen:
-            seen.add(parsed.adam_id)
-            tracks.append(parsed)
-    if not tracks:
-        raise PlaylistError('no catalog result for ISRC %s' % code, kind='isrc', id=code)
-    return CatalogCollection(
-        kind='isrc',
-        resource_id=code,
-        storefront=sf,
-        title=f'ISRC {code}',
-        tracks=tuple(tracks),
-        source='amp-isrc',
-    )
 
 def fetch_itunes_lookup_tracks(http, album_id: str, storefront: str = 'us') -> CatalogCollection:
     """Fallback public album track lookup via the unauthenticated lookup API."""
@@ -1538,9 +1041,6 @@ def fetch_itunes_lookup_tracks(http, album_id: str, storefront: str = 'us') -> C
     collection_artwork = ''
     collection_release_date = ''
     collection_track_count = None
-    collection_copyright = ''
-    collection_content_rating = ''
-    collection_id = str(album_id)
     indexed: list[tuple[tuple[int, int, int], CatalogTrack]] = []
     for pos, row in enumerate(results):
         if not isinstance(row, dict):
@@ -1555,12 +1055,6 @@ def fetch_itunes_lookup_tracks(http, album_id: str, storefront: str = 'us') -> C
                 collection_artwork = str(row.get('artworkUrl100') or row.get('artworkUrl60') or '')
             if not collection_release_date:
                 collection_release_date = str(row.get('releaseDate') or '')
-            if not collection_copyright:
-                collection_copyright = str(row.get('copyright') or '')
-            if not collection_content_rating:
-                collection_content_rating = _normalize_content_rating(row.get('collectionExplicitness'))
-            if row.get('collectionId') is not None and str(row.get('collectionId')).isdigit():
-                collection_id = str(row['collectionId'])
             if collection_track_count is None and isinstance(row.get('trackCount'), int):
                 collection_track_count = int(row['trackCount'])
             continue
@@ -1578,8 +1072,6 @@ def fetch_itunes_lookup_tracks(http, album_id: str, storefront: str = 'us') -> C
         track_tot = int(raw_track_count) if isinstance(raw_track_count, int) else collection_track_count
         disc_tot = int(raw_disc_count) if isinstance(raw_disc_count, int) else None
         kind_str = 'music-videos' if row.get('kind') == 'music-video' else 'songs'
-        raw_col_id = row.get('collectionId')
-        raw_art_id = row.get('artistId')
         indexed.append((
             (disc_num or 1, track_num or (pos + 1), pos),
             CatalogTrack(
@@ -1592,18 +1084,11 @@ def fetch_itunes_lookup_tracks(http, album_id: str, storefront: str = 'us') -> C
                 album=str(row.get('collectionName') or title or ''),
                 album_artist=str(row.get('collectionArtistName') or collection_artist or row.get('artistName') or ''),
                 release_date=str(row.get('releaseDate') or collection_release_date or ''),
-                album_release_date=collection_release_date,
                 genre=str(row.get('primaryGenreName') or ''),
                 track_total=track_tot,
                 disc_total=disc_tot,
                 artwork_url=str(row.get('artworkUrl100') or row.get('artworkUrl60') or collection_artwork or ''),
                 duration_ms=_positive_int(row.get('trackTimeMillis')),
-                copyright=str(row.get('copyright') or collection_copyright or ''),
-                content_rating=_normalize_content_rating(row.get('trackExplicitness')),
-                album_id=str(raw_col_id) if raw_col_id is not None and str(raw_col_id).isdigit() else collection_id,
-                artist_id=str(raw_art_id) if raw_art_id is not None and str(raw_art_id).isdigit() else '',
-                album_content_rating=collection_content_rating,
-                album_is_apple_digital_master=False,
             ),
         ))
     indexed.sort(key=lambda pair: pair[0])
@@ -1623,35 +1108,16 @@ def fetch_itunes_lookup_tracks(http, album_id: str, storefront: str = 'us') -> C
 def resolve_catalog_tracks(http, kind: str, resource_id: str, storefront: str = 'us', *,
                            developer_token: str | None = None,
                            get_developer_token=None) -> tuple[CatalogCollection, str | None]:
-    """Resolve album/playlist/artist/ISRC tracks via the AMP catalog API (album lookup fallback)."""
+    """Resolve album/playlist tracks via AMP catalog API with lookup fallback for albums."""
     token = developer_token
-
-    def _ensure_token() -> str | None:
-        nonlocal token
+    amp_error = None
+    try:
         if not token:
             if get_developer_token is not None:
                 token = get_developer_token()
             else:
                 token = scrape_developer_token()
-        return token
-
-    if kind == 'artist':
-        active = _ensure_token()
-        if not active:
-            raise PlaylistError('artist catalog requires a developer token', kind=kind, id=resource_id)
-        return fetch_amp_artist_collection(http, resource_id, storefront, active), token
-    if kind == 'isrc':
-        active = _ensure_token()
-        if not active:
-            raise PlaylistError('ISRC lookup requires a developer token', kind=kind, id=resource_id)
-        return search_isrc(http, resource_id, storefront, active), token
-
-    amp_error = None
-    try:
-        active = _ensure_token()
-        if not active:
-            raise PlaylistError('album catalog requires a developer token', kind=kind, id=resource_id)
-        collection = fetch_amp_catalog_tracks(http, kind, resource_id, storefront, active)
+        collection = fetch_amp_catalog_tracks(http, kind, resource_id, storefront, token)
         return collection, token
     except Exception as exc:
         amp_error = exc
@@ -1689,10 +1155,7 @@ def _join(base: str, uri: str) -> str:
 def fetch_amp_song_metadata(http, adam_id: str, storefront: str, developer_token: str) -> CatalogTrack:
     """Fetch single-song metadata and artwork template from the AMP web catalog API."""
     sf = storefront_country_code(storefront)
-    url = _ensure_query_csv_tokens(
-        AMP_SONG_URL % {'storefront': sf, 'adam_id': str(adam_id)},
-        {'include': ('albums', 'artists')},
-    )
+    url = AMP_SONG_URL % {'storefront': sf, 'adam_id': str(adam_id)}
     headers = {
         'Authorization': 'Bearer ' + developer_token,
         'Origin': AMP_WEB,
@@ -1728,11 +1191,6 @@ def fetch_itunes_lookup_song_metadata(http, adam_id: str, storefront: str = 'us'
     results = doc.get('results') if isinstance(doc, dict) else None
     if not isinstance(results, list):
         raise PlaylistError('lookup song API returned no results', id=str(adam_id))
-    collection_copyright = ''
-    for row in results:
-        if isinstance(row, dict) and row.get('wrapperType') == 'collection' and row.get('copyright'):
-            collection_copyright = str(row.get('copyright') or '')
-            break
     for row in results:
         if not isinstance(row, dict) or row.get('wrapperType') != 'track':
             continue
@@ -1743,8 +1201,6 @@ def fetch_itunes_lookup_song_metadata(http, adam_id: str, storefront: str = 'us'
         raw_track = row.get('trackNumber')
         raw_track_count = row.get('trackCount')
         raw_disc_count = row.get('discCount')
-        raw_col_id = row.get('collectionId')
-        raw_art_id = row.get('artistId')
         return CatalogTrack(
             adam_id=str(raw_id),
             title=str(row.get('trackName') or ''),
@@ -1760,15 +1216,6 @@ def fetch_itunes_lookup_song_metadata(http, adam_id: str, storefront: str = 'us'
             disc_total=int(raw_disc_count) if isinstance(raw_disc_count, int) else None,
             artwork_url=str(row.get('artworkUrl100') or row.get('artworkUrl60') or ''),
             duration_ms=_positive_int(row.get('trackTimeMillis')),
-            copyright=str(row.get('copyright') or collection_copyright or ''),
-            content_rating=_normalize_content_rating(row.get('trackExplicitness')),
-            album_id=str(raw_col_id) if raw_col_id is not None and str(raw_col_id).isdigit() else '',
-            artist_id=str(raw_art_id) if raw_art_id is not None and str(raw_art_id).isdigit() else '',
-            album_content_rating=(
-                _normalize_content_rating(row.get('collectionExplicitness'))
-                if row.get('collectionExplicitness') is not None
-                else None
-            ),
         )
     raise PlaylistError('lookup song API returned no track row', id=str(adam_id))
 
@@ -1829,23 +1276,7 @@ def extract_dispatch_metadata(document: dict | None, adam_id: str = '') -> Catal
     sample_rate = _positive_int(meta.get('sampleRate'))
     bit_rate = _positive_int(meta.get('bitRate') or meta.get('bit-rate'))
     art_url = str(item.get('artworkURL') or meta.get('artworkURL') or asset_art_url or '').strip()
-    copyright_text = str(meta.get('copyright') or '').strip()
-    record_label = str(meta.get('recordLabel') or meta.get('publisher') or '').strip()
-    upc = str(meta.get('upc') or '').strip()
-    isrc = str(meta.get('isrc') or '').strip()
-    content_rating = _normalize_content_rating(meta.get('explicit') if meta.get('explicit') is not None else meta.get('contentRating'))
-    def _id_str(val: object) -> str:
-        if isinstance(val, bool) or val is None:
-            return ''
-        text = str(val).strip()
-        return text if text.isdigit() and int(text) > 0 else ''
-    album_id = _id_str(meta.get('playlistId') or meta.get('collectionId'))
-    artist_id = _id_str(meta.get('artistId'))
-    composer_id = _id_str(meta.get('composerId'))
-    genre_id = _id_str(meta.get('genreId'))
-    storefront_id = _id_str(meta.get('s') or meta.get('storefrontId'))
-    is_compilation = bool(meta.get('compilation'))
-    if not any((title, artist, album, release_date, raw_track, art_url, duration_ms, sample_rate, copyright_text, album_id)):
+    if not any((title, artist, album, release_date, raw_track, art_url, duration_ms, sample_rate)):
         return None
     return CatalogTrack(
         adam_id=str(adam_id or item.get('songId') or ''),
@@ -1861,130 +1292,34 @@ def extract_dispatch_metadata(document: dict | None, adam_id: str = '') -> Catal
         track_total=int(raw_track_count) if isinstance(raw_track_count, int) else None,
         disc_total=int(raw_disc_count) if isinstance(raw_disc_count, int) else None,
         artwork_url=art_url,
-        isrc=isrc,
         duration_ms=duration_ms,
         sample_rate=sample_rate,
         bit_rate=bit_rate,
-        copyright=copyright_text,
-        record_label=record_label,
-        upc=upc,
-        content_rating=content_rating,
-        album_id=album_id,
-        artist_id=artist_id,
-        composer_id=composer_id,
-        genre_id=genre_id,
-        storefront_id=storefront_id,
-        is_compilation=is_compilation,
     )
-
-
-_MAX_ARTWORK_TOKEN = '10000x0w-999'
-_ARTWORK_THUMB_RE = re.compile(r'^https?://is\d-ssl\.mzstatic\.com/image/thumb')
-_ARTWORK_ORIGINAL_BASE = 'https://a5.mzstatic.com/us/r1000/0'
-
-
-def validate_artwork_format(value: str) -> str:
-    """Normalize and validate an artwork image format (``jpg``, ``jpeg``, or ``png``)."""
-    if not isinstance(value, str):
-        raise ConfigError("artwork format must be 'jpg' or 'png'", artwork_format=value)
-    normalized = _ARTWORK_FORMAT_ALIASES.get(value.strip().lower())
-    if normalized is None:
-        raise ConfigError(
-            "artwork format must be 'jpg' or 'png' (alias: 'jpeg')",
-            artwork_format=value,
-        )
-    return normalized
-
-
-def _split_url_suffix(url: str) -> tuple[str, str]:
-    """Split ``url`` into ``(base, suffix)`` where ``suffix`` begins at the first ``?`` or ``#``."""
-    cut = len(url)
-    for sep in ('?', '#'):
-        idx = url.find(sep)
-        if idx != -1 and idx < cut:
-            cut = idx
-    return url[:cut], url[cut:]
-
-
-def _replace_final_image_ext(url: str, ext: str) -> str:
-    """Rewrite the trailing image extension on the final path segment of ``url``."""
-    base, suffix = _split_url_suffix(url)
-    head, sep, tail = base.rpartition('/')
-    if not sep or not tail:
-        return url
-    rewritten = _ARTWORK_EXT_RE.sub('.' + ext, tail, count=1)
-    if rewritten == tail:
-        return url
-    return head + sep + rewritten + suffix
-
-
-def _max_artwork_url(url: str, *, artwork_format: str = DEFAULT_ARTWORK_FORMAT) -> str:
-    """Rewrite an artwork URL to request the largest rendition (``10000x0w-999``)."""
-    ext = validate_artwork_format(artwork_format)
-    if '{w}x{h}' in url:
-        return re.sub(r'\{w\}x\{h\}[^/?#]*', f'{_MAX_ARTWORK_TOKEN}.{ext}', url, count=1)
-    base, suffix = _split_url_suffix(url)
-    match = _LOOKUP_ARTWORK_DIM_RE.search(base)
-    if match is not None:
-        return base[:match.start()] + '/' + _MAX_ARTWORK_TOKEN + '.' + ext + suffix
-    return url
-
-
-def _original_artwork_url(url: str) -> str:
-    """Rewrite a thumbnail URL to the un-resampled master rendition."""
-    rewritten = _ARTWORK_THUMB_RE.sub(_ARTWORK_ORIGINAL_BASE, url, count=1)
-    if rewritten == url:
-        return url
-    head, separator, _tail = rewritten.rpartition('/')
-    return head if separator else rewritten
 
 
 def format_artwork_url(
     template: str,
-    size: int | str = DEFAULT_ARTWORK_SIZE,
+    size: int = DEFAULT_ARTWORK_SIZE,
     *,
     max_width: int = 0,
     max_height: int = 0,
-    variant: str = '',
-    artwork_format: str = DEFAULT_ARTWORK_FORMAT,
 ) -> str:
-    """Expand an artwork URL template ({w}/{h}/{f}) or lookup dimension suffix to concrete dimensions.
-
-    ``size='max'`` (or ``variant='max'``) asks for the maximum-resolution
-    rendition (``10000x0w-999``) instead of a square resize; ``variant='original'``
-    rewrites an ``is*-ssl`` thumbnail URL to the master image and drops the
-    size/file segment. ``artwork_format`` selects ``jpg`` (default, alias ``jpeg``)
-    or ``png`` for resizable artwork URLs.
-    """
-    ext = validate_artwork_format(artwork_format)
+    """Expand an artwork URL template ({w}/{h}/{f}) or lookup dimension suffix to concrete dimensions."""
     if not isinstance(template, str) or not template.strip():
         return ''
     url = template.strip()
-    mode = (variant or '').strip().lower()
-    if isinstance(size, str) and size.strip().lower() == 'max':
-        mode = 'max'
-    if mode == 'original':
-        return _original_artwork_url(url)
-    if mode == 'max':
-        return _max_artwork_url(url, artwork_format=ext)
-    try:
-        target = max(1, int(size or DEFAULT_ARTWORK_SIZE))
-    except (TypeError, ValueError):
-        target = DEFAULT_ARTWORK_SIZE
+    target = max(1, int(size or DEFAULT_ARTWORK_SIZE))
     width = min(target, max_width) if max_width > 0 else target
     height = min(target, max_height) if max_height > 0 else target
     if '{w}' in url or '{h}' in url or '{f}' in url:
-        has_fmt_placeholder = '{f}' in url
-        expanded = (
+        return (
             url.replace('{w}', str(width))
             .replace('{h}', str(height))
-            .replace('{f}', ext)
+            .replace('{f}', 'jpg')
         )
-        return expanded if has_fmt_placeholder else _replace_final_image_ext(expanded, ext)
-    base, suffix = _split_url_suffix(url)
-    if _LOOKUP_ARTWORK_DIM_RE.search(base):
-        resized = _LOOKUP_ARTWORK_DIM_RE.sub(f'/{width}x{height}\\1', base)
-        return _replace_final_image_ext(resized + suffix, ext)
+    if _LOOKUP_ARTWORK_DIM_RE.search(url):
+        return _LOOKUP_ARTWORK_DIM_RE.sub(f'/{width}x{height}\\1', url)
     return url
 
 
@@ -2001,8 +1336,18 @@ def _response_header(response, name: str) -> str:
     return ''
 
 
-def _fetch_concrete_artwork(http, concrete: str) -> tuple[bytes, str] | None:
-    """Download one already-expanded artwork URL; None on invalid/failed response."""
+def fetch_artwork(
+    http,
+    artwork_url: str,
+    *,
+    size: int = DEFAULT_ARTWORK_SIZE,
+    max_width: int = 0,
+    max_height: int = 0,
+) -> tuple[bytes, str] | None:
+    """Download cover artwork bytes and MIME type; returns None on invalid/failed response."""
+    concrete = format_artwork_url(artwork_url, size=size, max_width=max_width, max_height=max_height)
+    if not concrete:
+        return None
     response = http(concrete, b'', {'Accept': 'image/*'}, 'GET')
     if response.status != 200 or not response.body:
         return None
@@ -2012,211 +1357,6 @@ def _fetch_concrete_artwork(http, concrete: str) -> tuple[bytes, str] | None:
         return None
     normalized_mime = 'image/png' if img_type == 14 else 'image/jpeg'
     return bytes(response.body), normalized_mime
-
-
-def _fallback_artwork_url(
-    artwork_url: str,
-    size,
-    max_width: int,
-    max_height: int,
-    *,
-    artwork_format: str = DEFAULT_ARTWORK_FORMAT,
-) -> str:
-    """Return the square-resize URL used when a ``max``/``original`` request fails."""
-    fallback_size = size if isinstance(size, int) else DEFAULT_ARTWORK_SIZE
-    return format_artwork_url(
-        artwork_url,
-        size=fallback_size,
-        max_width=max_width,
-        max_height=max_height,
-        artwork_format=artwork_format,
-    )
-
-
-def _fetch_artwork_variant(
-    http,
-    artwork_url: str,
-    *,
-    size,
-    max_width: int,
-    max_height: int,
-    variant: str,
-    artwork_format: str = DEFAULT_ARTWORK_FORMAT,
-) -> tuple[bytes, str] | None:
-    """Fetch one artwork rendition, falling back to the sized URL on failure."""
-    concrete = format_artwork_url(
-        artwork_url,
-        size=size,
-        max_width=max_width,
-        max_height=max_height,
-        variant=variant,
-        artwork_format=artwork_format,
-    )
-    if not concrete:
-        return None
-    fetched = _fetch_concrete_artwork(http, concrete)
-    if fetched is not None:
-        return fetched
-    fallback = _fallback_artwork_url(
-        artwork_url,
-        size,
-        max_width,
-        max_height,
-        artwork_format=artwork_format,
-    )
-    if fallback and fallback != concrete:
-        return _fetch_concrete_artwork(http, fallback)
-    return None
-
-
-def fetch_artwork(
-    http,
-    artwork_url: str,
-    *,
-    size: int | str = DEFAULT_ARTWORK_SIZE,
-    max_width: int = 0,
-    max_height: int = 0,
-    variant: str = '',
-    artwork_format: str = DEFAULT_ARTWORK_FORMAT,
-) -> tuple[bytes, str] | None:
-    """Download cover artwork bytes and MIME type; returns None on invalid/failed response."""
-    return _fetch_artwork_variant(
-        http,
-        artwork_url,
-        size=size,
-        max_width=max_width,
-        max_height=max_height,
-        variant=variant,
-        artwork_format=artwork_format,
-    )
-
-
-class CoverCache:
-    """Thread-safe in-process cache that de-duplicates cover artwork downloads.
-
-    Concurrent lookups of the same concrete artwork URL issue exactly one HTTP
-    request: the first caller fetches while the others wait on an event and then
-    read the stored result.  Misses are cached as well, so a broken URL is not
-    re-fetched for every track of the same album.
-    """
-
-    def __init__(self, max_entries: int = 64) -> None:
-        self._lock = threading.Lock()
-        self._entries: OrderedDict[str, tuple[bytes, str] | None] = OrderedDict()
-        self._pending: dict[str, threading.Event] = {}
-        self._max_entries = max(1, int(max_entries))
-        self._hits = 0
-        self._misses = 0
-
-    def __len__(self) -> int:
-        with self._lock:
-            return len(self._entries)
-
-    def clear(self) -> None:
-        """Drop every cached entry (in-flight requests are unaffected)."""
-        with self._lock:
-            self._entries.clear()
-
-    def stats(self) -> dict[str, int]:
-        """Return counters: ``hits``, ``misses``, and ``entries``."""
-        with self._lock:
-            return {'hits': self._hits, 'misses': self._misses, 'entries': len(self._entries)}
-
-    def get(
-        self,
-        http,
-        artwork_url: str,
-        *,
-        size: int | str = DEFAULT_ARTWORK_SIZE,
-        max_width: int = 0,
-        max_height: int = 0,
-        variant: str = '',
-        artwork_format: str = DEFAULT_ARTWORK_FORMAT,
-    ) -> tuple[bytes, str] | None:
-        """Return artwork bytes for ``artwork_url``, fetching at most once."""
-        ext = validate_artwork_format(artwork_format)
-        url_key = format_artwork_url(
-            artwork_url,
-            size=size,
-            max_width=max_width,
-            max_height=max_height,
-            variant=variant,
-            artwork_format=ext,
-        )
-        if not url_key:
-            return None
-        key = f'{url_key}|{ext}' if (variant or '').strip().lower() == 'original' else url_key
-        while True:
-            with self._lock:
-                if key in self._entries:
-                    value = self._entries[key]
-                    self._entries.move_to_end(key)
-                    self._hits += 1
-                    return value
-                pending = self._pending.get(key)
-                owner = pending is None
-                if pending is None:
-                    pending = threading.Event()
-                    self._pending[key] = pending
-            if not owner:
-                pending.wait()
-                continue
-            fetched: tuple[bytes, str] | None = None
-            failure: BaseException | None = None
-            try:
-                fetched = _fetch_artwork_variant(
-                    http,
-                    artwork_url,
-                    size=size,
-                    max_width=max_width,
-                    max_height=max_height,
-                    variant=variant,
-                    artwork_format=artwork_format,
-                )
-            except BaseException as exc:
-                failure = exc
-            with self._lock:
-                self._pending.pop(key, None)
-                if failure is None:
-                    self._store(key, fetched)
-                    if fetched is None:
-                        self._misses += 1
-                pending.set()
-            if failure is not None:
-                raise failure
-            return fetched
-
-    def _store(self, key: str, value: tuple[bytes, str] | None) -> None:
-        self._entries[key] = value
-        self._entries.move_to_end(key)
-        while len(self._entries) > self._max_entries:
-            self._entries.popitem(last=False)
-
-
-COVER_CACHE = CoverCache()
-
-
-def fetch_artwork_cached(
-    cache: CoverCache,
-    http,
-    artwork_url: str,
-    *,
-    size: int | str = DEFAULT_ARTWORK_SIZE,
-    max_width: int = 0,
-    max_height: int = 0,
-    variant: str = '',
-    artwork_format: str = DEFAULT_ARTWORK_FORMAT,
-) -> tuple[bytes, str] | None:
-    """Fetch artwork through a shared ``CoverCache`` (one request per album cover)."""
-    return cache.get(
-        http,
-        artwork_url,
-        size=size,
-        max_width=max_width,
-        max_height=max_height,
-        variant=variant,
-        artwork_format=artwork_format,
-    )
 
 
 def fetch_amp_lyrics(
@@ -2262,296 +1402,51 @@ def fetch_amp_lyrics(
     }
 
 
-@dataclass(frozen=True)
-class TtmlSegment:
-    """One text run of a TTML lyric line, optionally carrying word timing."""
-    text: str
-    begin_ms: int | None = None
-    end_ms: int | None = None
-
-
-@dataclass(frozen=True)
-class TtmlLine:
-    """One ``<p>`` lyric line with its timing, word segments, and translation extras."""
-    text: str
-    begin_ms: int | None = None
-    end_ms: int | None = None
-    segments: tuple[TtmlSegment, ...] = ()
-    key: str = ''
-    translation: str = ''
-    transliteration: str = ''
-
-
-@dataclass(frozen=True)
-class TtmlLyrics:
-    """A parsed TTML lyric document grouped into stanzas (one per ``<div>``)."""
-    stanzas: tuple[tuple[TtmlLine, ...], ...] = ()
-    language: str = ''
-    translation_type: str = ''
-    source: str = ''
-
-    @property
-    def lines(self) -> tuple[TtmlLine, ...]:
-        """Flatten every stanza into one line sequence."""
-        return tuple(line for stanza in self.stanzas for line in stanza)
-
-    def is_empty(self) -> bool:
-        """Return ``True`` when no lyric line was parsed."""
-        return not self.stanzas
-
-
-LYRICS_FORMATS = ('plain', 'lrc', 'karaoke', 'ttml')
-
-
-def _local_tag(tag: str) -> str:
-    return tag.rsplit('}', 1)[-1] if '}' in tag else tag
-
-
-def _ttml_attr(element, name: str) -> str:
-    """Read an attribute by local name, ignoring any XML namespace prefix."""
-    value = element.get(name)
-    if value:
-        return value.strip()
-    for attr_name, attr_value in element.attrib.items():
-        if attr_value and _local_tag(attr_name) == name:
-            return attr_value.strip()
-    return ''
-
-
-def _ttml_ms(value: str | None) -> int | None:
-    """Convert a TTML clock value to milliseconds (``hh:mm:ss.mmm``, ``12.5s``, ``250ms``)."""
-    if not value:
-        return None
-    text = value.strip()
-    if not text:
-        return None
-    try:
-        if text.endswith('ms'):
-            return int(round(float(text[:-2])))
-        if text.endswith('s'):
-            return int(round(float(text[:-1]) * 1000))
-        fields = text.split(':')
-        if len(fields) == 3:
-            return int(round((int(fields[0]) * 3600 + int(fields[1]) * 60 + float(fields[2])) * 1000))
-        if len(fields) == 2:
-            return int(round((int(fields[0]) * 60 + float(fields[1])) * 1000))
-        return int(round(float(text) * 1000))
-    except (TypeError, ValueError):
-        return None
-
-
-def _normalize_text(value: str) -> str:
-    return ' '.join((value or '').split())
-
-
-def _index_extra_text(element, target: dict[str, str]) -> None:
-    """Record ``<text for="...">`` (or the element itself) under its line key."""
-    for child in element.iter():
-        if _local_tag(child.tag) != 'text':
-            continue
-        key = _ttml_attr(child, 'for')
-        if key and key not in target:
-            target[key] = _normalize_text(''.join(child.itertext()))
-    key = _ttml_attr(element, 'for')
-    if key and key not in target:
-        target[key] = _normalize_text(''.join(element.itertext()))
-
-
-def _collect_lyrics_extras(root) -> tuple[dict[str, str], dict[str, str], str]:
-    """Index ``<translation>``/``<transliteration>`` lines by their ``for`` key."""
-    translations: dict[str, str] = {}
-    transliterations: dict[str, str] = {}
-    translation_type = ''
-    for element in root.iter():
-        name = _local_tag(element.tag)
-        if name == 'translations':
-            translation_type = translation_type or _ttml_attr(element, 'type')
-        elif name == 'translation':
-            translation_type = translation_type or _ttml_attr(element, 'type')
-            _index_extra_text(element, translations)
-        elif name == 'transliteration':
-            _index_extra_text(element, transliterations)
-    return translations, transliterations, translation_type
-
-
-def _parse_ttml_line(
-    paragraph,
-    translations: dict[str, str],
-    transliterations: dict[str, str],
-) -> TtmlLine:
-    """Walk one ``<p>`` once, collecting ``text``/``tail`` runs (no nested-span duplicates)."""
-    parts: list[TtmlSegment] = []
-
-    def collect(element) -> None:
-        timed = _local_tag(element.tag) == 'span'
-        begin = _ttml_ms(element.get('begin')) if timed else None
-        end = _ttml_ms(element.get('end')) if timed else None
-        if element.text:
-            parts.append(TtmlSegment(element.text, begin, end))
-        for child in element:
-            if _local_tag(child.tag) == 'br':
-                parts.append(TtmlSegment('\n'))
-            else:
-                collect(child)
-            if child.tail:
-                if parts:
-                    previous = parts[-1]
-                    parts[-1] = TtmlSegment(previous.text + child.tail, previous.begin_ms, previous.end_ms)
-                else:
-                    parts.append(TtmlSegment(child.tail))
-
-    collect(paragraph)
-    key = _ttml_attr(paragraph, 'key')
-    return TtmlLine(
-        text=''.join(part.text for part in parts),
-        begin_ms=_ttml_ms(paragraph.get('begin')),
-        end_ms=_ttml_ms(paragraph.get('end')),
-        segments=tuple(parts),
-        key=key,
-        translation=translations.get(key, '') if key else '',
-        transliteration=transliterations.get(key, '') if key else '',
-    )
-
-
-def parse_ttml(ttml: str) -> TtmlLyrics:
-    """Parse a TTML lyric document into timed lines, stanzas, and translation extras."""
+def parse_ttml_lyrics(ttml: str) -> str:
+    """Convert an AMP TTML XML lyrics document into clean newline-separated plain text."""
     if not isinstance(ttml, str) or not ttml.strip():
-        return TtmlLyrics()
+        return ''
     try:
         root = ET.fromstring(ttml.strip())
     except ET.ParseError:
-        return TtmlLyrics()
-    translations, transliterations, translation_type = _collect_lyrics_extras(root)
+        return ''
+    def _local(tag: str) -> str:
+        return tag.rsplit('}', 1)[-1] if '}' in tag else tag
+
+    def _p_text(elem) -> str:
+        parts: list[str] = []
+        if elem.text:
+            parts.append(elem.text)
+        for child in elem:
+            if _local(child.tag) == 'br':
+                parts.append('\n')
+            else:
+                parts.append(''.join(child.itertext()))
+            if child.tail:
+                parts.append(child.tail)
+        lines = [' '.join(seg.split()) for seg in ''.join(parts).splitlines()]
+        return '\n'.join(line for line in lines if line)
+
+    paragraphs_by_div: list[list[str]] = []
     body = None
-    for element in root.iter():
-        if _local_tag(element.tag) == 'body':
-            body = element
+    for elem in root.iter():
+        if _local(elem.tag) == 'body':
+            body = elem
             break
     container = body if body is not None else root
-    stanzas: list[tuple[TtmlLine, ...]] = []
-    divs = [child for child in container if _local_tag(child.tag) == 'div']
+    divs = [el for el in container if _local(el.tag) == 'div']
     if divs:
         for div in divs:
-            lines = tuple(
-                _parse_ttml_line(p, translations, transliterations)
-                for p in div.iter()
-                if _local_tag(p.tag) == 'p'
-            )
-            if lines:
-                stanzas.append(lines)
+            lines = [_p_text(p) for p in div.iter() if _local(p.tag) == 'p']
+            cleaned = [ln for ln in lines if ln]
+            if cleaned:
+                paragraphs_by_div.append(cleaned)
     else:
-        lines = tuple(
-            _parse_ttml_line(p, translations, transliterations)
-            for p in container.iter()
-            if _local_tag(p.tag) == 'p'
-        )
-        if lines:
-            stanzas.append(lines)
-    return TtmlLyrics(
-        stanzas=tuple(stanzas),
-        language=_ttml_attr(root, 'lang'),
-        translation_type=translation_type,
-        source=ttml,
-    )
-
-
-def _lrc_stamp(milliseconds: int | None) -> str:
-    """Format milliseconds as an LRC ``mm:ss.xx`` timestamp."""
-    if milliseconds is None or milliseconds < 0:
-        return ''
-    centiseconds = int(round(milliseconds / 10.0))
-    minutes, remainder = divmod(centiseconds, 6000)
-    seconds, fraction = divmod(remainder, 100)
-    return '%02d:%02d.%02d' % (minutes, seconds, fraction)
-
-
-def _plain_lines(line: TtmlLine) -> list[str]:
-    cleaned = [_normalize_text(raw) for raw in line.text.splitlines()]
-    return [text for text in cleaned if text]
-
-
-def _lrc_line(
-    line: TtmlLine,
-    *,
-    karaoke: bool,
-    translation: bool,
-    transliteration: bool,
-    translation_type: str,
-) -> list[str]:
-    stamp = _lrc_stamp(line.begin_ms)
-    prefix = '[%s]' % stamp if stamp else ''
-    body = ' '.join(_plain_lines(line))
-    replacement = bool(translation and line.translation and translation_type == 'replacement')
-    if replacement:
-        body = line.translation
-    if karaoke:
-        timed = [segment for segment in line.segments if segment.begin_ms is not None and segment.text]
-        if timed:
-            pieces: list[str] = []
-            for segment in line.segments:
-                if not segment.text:
-                    continue
-                segment_stamp = _lrc_stamp(segment.begin_ms)
-                pieces.append(('<%s>' % segment_stamp if segment_stamp else '') + segment.text)
-            body = ''.join(pieces).strip()
-    rendered = [prefix + body] if (body or prefix) else []
-    if translation and not replacement and line.translation:
-        rendered.append(prefix + line.translation)
-    if transliteration and line.transliteration:
-        rendered.append(prefix + line.transliteration)
-    return rendered
-
-
-def render_lyrics(
-    ttml: str,
-    fmt: str = 'plain',
-    *,
-    translation: bool = True,
-    transliteration: bool = False,
-) -> str:
-    """Render a TTML lyric document as plain text, LRC, karaoke LRC, or raw TTML."""
-    requested = (fmt or 'plain').strip().lower()
-    if requested not in LYRICS_FORMATS:
-        raise ValueError('unsupported lyrics format: %r' % (fmt,))
-    if requested == 'ttml':
-        return ttml if isinstance(ttml, str) else ''
-    document = parse_ttml(ttml)
-    if requested == 'plain':
-        blocks: list[str] = []
-        for stanza in document.stanzas:
-            lines: list[str] = []
-            for line in stanza:
-                lines.extend(_plain_lines(line))
-            if lines:
-                blocks.append('\n'.join(lines))
-        return '\n\n'.join(blocks)
-    karaoke = requested == 'karaoke'
-    rendered: list[str] = []
-    for stanza in document.stanzas:
-        for line in stanza:
-            rendered.extend(_lrc_line(
-                line,
-                karaoke=karaoke,
-                translation=translation,
-                transliteration=transliteration,
-                translation_type=document.translation_type,
-            ))
-    return '\n'.join(rendered)
-
-
-def lyrics_sidecar_name(audio_path: str, fmt: str = 'plain') -> str:
-    """Return the sidecar file name holding lyrics for ``audio_path``."""
-    requested = (fmt or 'plain').strip().lower()
-    if requested not in LYRICS_FORMATS:
-        raise ValueError('unsupported lyrics format: %r' % (fmt,))
-    suffix = {'plain': '.txt', 'lrc': '.lrc', 'karaoke': '.lrc', 'ttml': '.ttml'}[requested]
-    stem = Path(audio_path).stem if audio_path else ''
-    return (stem or 'lyrics') + suffix
-
-
-def parse_ttml_lyrics(ttml: str) -> str:
-    """Convert an AMP TTML XML lyrics document into clean newline-separated plain text."""
-    return render_lyrics(ttml, 'plain')
+        lines = [_p_text(p) for p in container.iter() if _local(p.tag) == 'p']
+        cleaned = [ln for ln in lines if ln]
+        if cleaned:
+            paragraphs_by_div.append(cleaned)
+    return '\n\n'.join('\n'.join(group) for group in paragraphs_by_div)
 
 
 def _positive_int(value) -> int | None:
@@ -2887,24 +1782,15 @@ def inspect_mp4_artifact(path: Path | str) -> dict:
                                         sr_int = sr_fixed >> 16
                                         if sr_int >= 8000:
                                             stsd_sample_rate = sr_int
-                                        # Parse ALACSpecificConfig inside nested alac box (or QuickTime wave/alac; supports >65535 Hz)
+                                        # Parse ALACSpecificConfig inside nested alac box (supports >65535 Hz)
                                         try:
-                                            from .media import _sample_entry_child_start
-                                            child_off = _sample_entry_child_start(stsd_p, entry.type, entry.payload_start, entry.end) - entry.payload_start
-                                            alac_subs = []
-                                            for sub in iter_boxes(ep, child_off, len(ep)):
+                                            for sub in iter_boxes(ep, 28, len(ep)):
                                                 if sub.type == 'alac':
-                                                    alac_subs.append(sub)
-                                                elif sub.type == 'wave':
-                                                    alac_subs.extend(
-                                                        w for w in iter_boxes(ep, sub.payload_start, sub.end) if w.type == 'alac'
-                                                    )
-                                            for sub in alac_subs:
-                                                ap = ep[sub.payload_start:sub.end]
-                                                if len(ap) >= 28:
-                                                    sr32 = struct.unpack_from('>I', ap, 24)[0]
-                                                    if 8000 <= sr32 <= 768000:
-                                                        alac_sample_rate = sr32
+                                                    ap = ep[sub.payload_start:sub.end]
+                                                    if len(ap) >= 28:
+                                                        sr32 = struct.unpack_from('>I', ap, 24)[0]
+                                                        if 8000 <= sr32 <= 768000:
+                                                            alac_sample_rate = sr32
                                         except Exception:
                                             pass
                                     break
@@ -2994,14 +1880,7 @@ def verify_downloaded_artifact(
                 f'declared ({ref_duration_source}) {ref_duration_ms / 1000.0:.2f}s (delta {diff_ms / 1000.0:.2f}s > tolerance {tol_ms / 1000.0:.2f}s)'
             )
 
-    # Sample rate verification: for HLS streams only compare when the selected HLS variant
-    # declares a sample rate (e.g. ALAC); dispatch assets[*].metadata.sampleRate describes
-    # the legacy 44.1 kHz single-file asset and does not constrain 48 kHz HLS AAC/Atmos.
-    expected_sr = (
-        variant_sample_rate
-        if (variant_sample_rate and variant_sample_rate > 0)
-        else (None if is_hls_stream else declared_sample_rate)
-    )
+    expected_sr = variant_sample_rate if (variant_sample_rate and variant_sample_rate > 0) else declared_sample_rate
     if expected_sr and actual_sample_rate and actual_sample_rate != expected_sr:
         warnings.append(
             f'Artifact sample rate mismatch: actual {actual_sample_rate} Hz, declared {expected_sr} Hz'
