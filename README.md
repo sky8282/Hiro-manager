@@ -19,6 +19,7 @@ English / [简体中文](./README-CN.md)
 │       └── build.yml    # GitHub Actions one-click multi-platform build (macOS/Linux/Windows) & optional Release
 ├── main.go              # Entrypoint, static & gateway routes, regional listeners, SIGHUP reload & graceful shutdown
 ├── default_config.go    # Embedded default config.yaml template & auto-generation next to binary when missing
+├── embed_runtime.go     # Embeds Hiro templates and automatically generates missing files in the same directory on startup
 ├── types.go             # Constants, config/data models, key-format resolution, URL/IP helpers & storefront map
 ├── store.go             # SQLite WAL persistence and one-time legacy manager.json migration
 ├── auth.go              # bcrypt hashing, HMAC cookie, same-origin CSRF, RBAC, Bearer/X-Compat-Key & CORS

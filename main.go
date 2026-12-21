@@ -80,6 +80,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("load config failed: %v", err)
 	}
+	if err := ensureEmbeddedRuntime(&appCfg, cfgPath); err != nil {
+		log.Fatalf("extract embedded python runtime failed: %v", err)
+	}
 
 	store, err := OpenStore(appCfg.Server.DBPath)
 	if err != nil {

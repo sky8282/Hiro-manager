@@ -19,6 +19,7 @@
 │       └── build.yml    # GitHub Actions 一键全平台编译（macOS/Linux/Windows）与可选 Release 发布
 ├── main.go              # 程序入口、静态资源与网关路由、分区域端口启动、SIGHUP 热重载与优雅退出
 ├── default_config.go    # 内置默认 config.yaml 模板与启动缺失时同目录自动生成
+├── embed_runtime.go     # 内置 Hiro 模板与启动缺失时同目录自动生成
 ├── types.go             # 全局常量、配置/数据模型、密钥格式解析、IP/URL 工具与 Storefront 区域映射
 ├── store.go             # SQLite WAL 持久化存储与旧版 manager.json 单次自动迁移
 ├── auth.go              # bcrypt 密码哈希、HMAC Cookie、同源 CSRF、RBAC、Bearer/X-Compat-Key 与 CORS
