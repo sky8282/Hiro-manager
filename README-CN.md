@@ -112,10 +112,10 @@ go mod tidy
 # 直接运行
 go run . -config config.yaml
 
-# macOS ARM
+# macOS ARM64
 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o Hiro-manager-darwin-arm64 .
 
-# macOS X86
+# macOS AMD64
 CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o Hiro-manager-darwin-amd64 .
 
 # Linux AMD64
