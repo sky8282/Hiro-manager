@@ -10,6 +10,8 @@ import (
 	"strings"
 )
 
+//go:embed Hiro.py
+//go:embed all:hiro
 var embeddedPythonFS embed.FS
 
 func ensureEmbeddedRuntime(appCfg *AppConfig, cfgPath string) error {

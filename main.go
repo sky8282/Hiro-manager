@@ -18,7 +18,10 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+//go:embed index.html
 var embeddedIndexHTML []byte
+
+//go:embed style.css
 var embeddedStyleCSS []byte
 
 func loadAppConfig(path string) (AppConfig, error) {
