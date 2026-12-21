@@ -18,10 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
-
-	"github.com/creack/pty"
 )
 
 var (
@@ -441,9 +438,7 @@ func (p *ManagedProcess) Stop() {
 	p.mutex.Unlock()
 
 	if pidToKill > 0 {
-		if err := syscall.Kill(-pidToKill, syscall.SIGTERM); err != nil {
-			_ = syscall.Kill(pidToKill, syscall.SIGTERM)
-		}
+		terminateProcessTree(pidToKill)
 		select {
 		case <-done:
 			if cancel != nil {
@@ -458,9 +453,7 @@ func (p *ManagedProcess) Stop() {
 		cancel()
 	}
 	if pidToKill > 0 {
-		if err := syscall.Kill(-pidToKill, syscall.SIGKILL); err != nil {
-			_ = syscall.Kill(pidToKill, syscall.SIGKILL)
-		}
+		forceKillProcessTree(pidToKill)
 	}
 	if ptmx != nil {
 		_ = ptmx.Close()
@@ -511,9 +504,7 @@ func (p *ManagedProcess) forceKill() {
 	ptmx := p.ptmx
 	p.mutex.Unlock()
 	if pid > 0 {
-		if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
-			_ = syscall.Kill(pid, syscall.SIGKILL)
-		}
+		forceKillProcessTree(pid)
 		p.appendSystemMsg(fmt.Sprintf("\033[31m--- force killed process group %d ---\033[0m", pid))
 	}
 	if ptmx != nil {
@@ -538,7 +529,7 @@ func (p *ManagedProcess) runOnce(ctx context.Context, args []string, isLogin boo
 	cmd.Dir = p.RuntimeDir
 	cmd.Env = append(os.Environ(), "PYTHONUNBUFFERED=1", "TERM=xterm-256color")
 
-	ptmx, err := pty.Start(cmd)
+	ptmx, err := startProcessIO(cmd)
 	if err != nil {
 		return -1, false, "", err
 	}

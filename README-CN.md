@@ -7,7 +7,7 @@
 ## 相关生态
 
 - Hiro 上游项目：https://github.com/SyngUp/Hiro
-- 配套下载器（AMD）：https://github.com/sky8282/apple-music-downloader
+- 配套下载器 ：https://github.com/sky8282/apple-music-downloader
 - 配套音乐服桥接：https://github.com/sky8282/apple-music-subsonic-navidrome
 
 ## 目录结构
@@ -72,7 +72,7 @@ pip install --upgrade -r requirements.txt
 cryptography>=41.0
 httpx[http2]>=0.27
 loguru>=0.7
-git+[https://github.com/SyngUp/Kotone.git](https://github.com/SyngUp/Kotone.git)
+git+https://github.com/SyngUp/Kotone.git
 ```
 
 > 若使用虚拟环境，请将 `config.yaml` 中的 `wrapper.python_bin` 改为该环境的解释器绝对路径（例如 `"/path/to/.venv/bin/python3"`）。
@@ -98,8 +98,8 @@ go mod download
 
 ```bash
 go mod init Hiro-manager
-go get [github.com/creack/pty](https://github.com/creack/pty) \
-  [github.com/gorilla/websocket](https://github.com/gorilla/websocket) \
+go get github.com/creack/pty \
+  github.com/gorilla/websocket \
   gopkg.in/yaml.v3 \
   modernc.org/sqlite \
   golang.org/x/crypto/bcrypt
@@ -112,16 +112,27 @@ go mod tidy
 # 直接运行
 go run . -config config.yaml
 
-# 编译当前平台二进制（零 CGO）
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o Hiro-manager .
+# macOS
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o Hiro-manager-darwin-arm64 .
 
-# macOS 交叉编译 Linux x86_64
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o Hiro-manager .
+CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o Hiro-manager-darwin-amd64 .
 
-# macOS 交叉编译 Linux ARM64
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o Hiro-manager .
+# Linux AMD64
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o Hiro-manager-linux-amd64 .
+
+# Linux ARM64
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o Hiro-manager-linux-arm64 .
+
+# Windows AMD64
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o Hiro-manager-windows-amd64.exe .
+
+# Windows ARM64
+CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o Hiro-manager-windows-arm64.exe .
 
 # 启动服务
+./Hiro-manager
+
+# 或指定配置文件启动
 ./Hiro-manager -config config.yaml
 ```
 
@@ -285,7 +296,7 @@ server:
   max_accounts_per_user: 5
   port_min: 12340
   port_max: 12999
-  allowed_origins: "[https://example.com](https://example.com);[https://demo.amdl.dev](https://demo.amdl.dev)"
+  allowed_origins: "https://example.com;https://demo.amdl.dev"
   enforce_origin: false
   require_compat_key: false
 

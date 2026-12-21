@@ -7,7 +7,7 @@ English / [简体中文](./README-CN.md)
 ## Ecosystem
 
 - Hiro upstream: https://github.com/SyngUp/Hiro
-- Companion downloader (AMD): https://github.com/sky8282/apple-music-downloader
+- Companion downloader : https://github.com/sky8282/apple-music-downloader
 - Companion music server bridge: https://github.com/sky8282/apple-music-subsonic-navidrome
 
 ## Folder Structure
@@ -72,7 +72,7 @@ pip install --upgrade -r requirements.txt
 cryptography>=41.0
 httpx[http2]>=0.27
 loguru>=0.7
-git+[https://github.com/SyngUp/Kotone.git](https://github.com/SyngUp/Kotone.git)
+git+https://github.com/SyngUp/Kotone.git
 ```
 
 > If using a venv, set `wrapper.python_bin` in `config.yaml` to the venv Python binary path (e.g., `"/path/to/.venv/bin/python3"`).
@@ -98,8 +98,8 @@ To initialize from scratch:
 
 ```bash
 go mod init Hiro-manager
-go get [github.com/creack/pty](https://github.com/creack/pty) \
-  [github.com/gorilla/websocket](https://github.com/gorilla/websocket) \
+go get github.com/creack/pty \
+  github.com/gorilla/websocket \
   gopkg.in/yaml.v3 \
   modernc.org/sqlite \
   golang.org/x/crypto/bcrypt
@@ -112,16 +112,27 @@ go mod tidy
 # Run directly
 go run . -config config.yaml
 
-# Build for current platform (zero CGO)
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o Hiro-manager .
+# macOS
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o Hiro-manager-darwin-arm64 .
 
-# Cross-compile for Linux x86_64 from macOS
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o Hiro-manager .
+CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o Hiro-manager-darwin-amd64 .
 
-# Cross-compile for Linux ARM64 from macOS
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o Hiro-manager .
+# Linux AMD64
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o Hiro-manager-linux-amd64 .
 
-# Start the gateway
+# Linux ARM64
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o Hiro-manager-linux-arm64 .
+
+# Windows AMD64
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o Hiro-manager-windows-amd64.exe .
+
+# Windows ARM64
+CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o Hiro-manager-windows-arm64.exe .
+
+# Start 
+./Hiro-manager
+
+# Or specify a configuration file
 ./Hiro-manager -config config.yaml
 ```
 
@@ -282,7 +293,7 @@ server:
   max_accounts_per_user: 5
   port_min: 12340
   port_max: 12999
-  allowed_origins: "[https://example.com](https://example.com);[https://demo.amdl.dev](https://demo.amdl.dev)"
+  allowed_origins: "https://example.com;https://demo.amdl.dev"
   enforce_origin: false
   require_compat_key: false
 
