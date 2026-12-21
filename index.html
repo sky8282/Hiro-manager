@@ -1040,7 +1040,7 @@ $('runProbeBtn').onclick = async () => {
 };
 
 $('purgeCacheBtn').onclick = async () => {
-  if (!confirm('继续将清空全站 L1 + L2 缓存并递增 Epoch\n短时间内会请求大量上游请求\n确认继续？')) return;
+  if (!confirm('继续将清空全站 L1 + L2 缓存并递增 Epoch\n短时间内会增加大量上游请求\n确认继续？')) return;
   const word = prompt('请输入 PURGE 确认清空缓存：');
   if (word !== 'PURGE') {
     setHint('purgeStatus', '已取消清空缓存', 2000);
