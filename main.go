@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	_ "embed"
 	"errors"
 	"flag"
 	"log"
@@ -15,6 +17,9 @@ import (
 
 	"gopkg.in/yaml.v3"
 )
+
+var embeddedIndexHTML []byte
+var embeddedStyleCSS []byte
 
 func loadAppConfig(path string) (AppConfig, error) {
 	data, err := os.ReadFile(path)
@@ -153,14 +158,15 @@ func main() {
 	})
 	mux.HandleFunc("/style.css", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
-		http.ServeFile(w, r, "style.css")
+		http.ServeContent(w, r, "style.css", time.Time{}, bytes.NewReader(embeddedStyleCSS))
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" && r.URL.Path != "/index.html" && r.URL.Path != "/admin" {
 			http.NotFound(w, r)
 			return
 		}
-		http.ServeFile(w, r, "index.html")
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		http.ServeContent(w, r, "index.html", time.Time{}, bytes.NewReader(embeddedIndexHTML))
 	})
 
 	httpServer := &http.Server{
