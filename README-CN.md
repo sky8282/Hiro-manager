@@ -152,6 +152,71 @@ CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o H
 > 请确保工作目录下存在 `index.html`、`style.css`、`Hiro.py` 与 `hiro/` 目录；`main.go` 直接从当前目录提供 `index.html` 和 `style.css`（强制返回 `Content-Type: text/css; charset=utf-8`）。
 > Linux / macOS 修改 `config.yaml` 后可执行 `kill -HUP <PID>` 热重载配置、同步限流参数并递增 `cacheEpoch`（无需中断子进程）；Windows 修改后重启进程即可生效。
 
+### 6. Docker 容器部署（GHCR）
+
+在 GitHub Actions 运行工作流时勾选 `push_docker` 即可构建并推送多架构镜像（`linux/amd64`、`linux/arm64`）至 GHCR。
+
+**1. 拉取镜像**
+
+```bash
+docker pull ghcr.io/sky8282/hiro-manager:latest
+```
+
+**2. 复制主程序、`Hiro.py` 和 `hiro` 文件夹到 `/opt/hiro-manager`**
+
+```bash
+mkdir -p /opt/hiro-manager && cd /opt/hiro-manager
+
+docker rm -f hiro-tmp 2>/dev/null || true
+docker create --name hiro-tmp ghcr.io/sky8282/hiro-manager:latest
+docker cp hiro-tmp:/app/Hiro-manager ./Hiro-manager
+docker cp hiro-tmp:/app/Hiro.py ./Hiro.py
+rm -rf ./hiro
+docker cp hiro-tmp:/app/hiro ./hiro
+docker rm hiro-tmp
+
+chmod +x /opt/hiro-manager/Hiro-manager
+```
+
+**3. 生成 `docker-compose.yml`（整目录挂载，运行数据与配置自动落盘到 `/opt/hiro-manager`）**
+
+```bash
+cat > /opt/hiro-manager/docker-compose.yml <<'EOF'
+services:
+  hiro-manager:
+    image: ghcr.io/sky8282/hiro-manager:latest
+    container_name: hiro-manager
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - /opt/hiro-manager:/app
+EOF
+```
+
+**4. 常用启停命令**
+
+```bash
+# 前台启动（日志输出到终端，按 Ctrl + C 停止）
+cd /opt/hiro-manager && docker compose up
+
+# 后台启动（首次启动会在 /opt/hiro-manager 自动生成配置与数据文件）
+cd /opt/hiro-manager && docker compose up -d
+
+# 查看实时日志
+cd /opt/hiro-manager && docker compose logs -f
+
+# 重启（修改 config.yaml 后生效）
+cd /opt/hiro-manager && docker compose restart
+
+# 停止容器
+cd /opt/hiro-manager && docker compose stop
+
+# 停止并删除容器（保留 /opt/hiro-manager 下的配置与数据）
+cd /opt/hiro-manager && docker compose down
+```
+
+> 后续镜像更新时，执行 `docker pull ghcr.io/sky8282/hiro-manager:latest` 后重新运行第 2 步更新程序文件，再执行 `docker compose restart` 即可，不会覆盖已有的配置与数据库。
+
 ## 工作原理与请求流程
 
 ```text
