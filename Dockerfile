@@ -25,7 +25,7 @@ RUN apt-get update && \
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY . ./
+COPY Hiro.py ./Hiro.py
 COPY hiro/ ./hiro/
 COPY --from=builder /out/Hiro-manager /app/Hiro-manager
 RUN chmod +x /app/Hiro-manager
