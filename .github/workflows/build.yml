@@ -3,8 +3,13 @@ name: Build Hiro-manager
 on:
   workflow_dispatch:
     inputs:
+      publish_release:
+        description: Publish GitHub Release
+        required: false
+        default: false
+        type: boolean
       release_tag:
-        description: Release tag (optional, e.g. v1.0.0)
+        description: Release tag (required if publishing Release, optional for Docker tag, e.g. v1.0.0)
         required: false
         default: ""
         type: string
@@ -74,7 +79,7 @@ jobs:
 
   release:
     needs: build
-    if: ${{ inputs.release_tag != '' }}
+    if: ${{ inputs.publish_release }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -94,6 +99,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.release_tag }}
         run: |
+          if [ -z "$TAG" ]; then
+            echo "Error: release_tag is required when publish_release is enabled."
+            exit 1
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
           else
@@ -138,3 +147,28 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Verify pushed image
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          IMAGE="$(printf '%s\n' "$TAGS" | head -n 1)"
+          echo "Testing image: $IMAGE"
+          docker pull "$IMAGE"
+
+          docker run --rm --entrypoint /bin/sh "$IMAGE" -c '
+            set -e
+            ls -la /app
+            ls -la /app/hiro
+            test -x /app/Hiro-manager
+            python3 -c "import cryptography, httpx, loguru, hiro; print(\"Python & hiro OK\")"
+            pip list
+            set +e
+            timeout 5 /app/Hiro-manager
+            code=$?
+            set -e
+            echo "Startup exit code: $code"
+            if [ "$code" -ne 0 ] && [ "$code" -ne 124 ]; then
+              exit "$code"
+            fi
+          '
