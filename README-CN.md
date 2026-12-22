@@ -154,7 +154,7 @@ CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o H
 
 ### 6. Docker 容器部署（GHCR）
 
-在 GitHub Actions 运行工作流时勾选 `push_docker` 即可构建并推送多架构镜像（`linux/amd64`、`linux/arm64`）至 GHCR。
+在 GitHub Actions 运行工作流时勾选 `push_docker` 即可构建并推送多架构镜像（`linux/amd64`、`linux/arm64`）至 GHCR。容器每次启动时会自动将镜像内的 `Hiro-manager`、`Hiro.py` 和 `hiro/` 同步到挂载目录，无需手动复制。
 
 **1. 拉取镜像**
 
@@ -162,25 +162,11 @@ CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o H
 docker pull ghcr.io/sky8282/hiro-manager:latest
 ```
 
-**2. 复制主程序、`Hiro.py` 和 `hiro` 文件夹到 `/opt/hiro-manager`**
+**2. 创建目录并生成 `docker-compose.yml`（整目录挂载，程序、配置与运行数据自动落盘到 `/opt/hiro-manager`）**
 
 ```bash
 mkdir -p /opt/hiro-manager && cd /opt/hiro-manager
 
-docker rm -f hiro-tmp 2>/dev/null || true
-docker create --name hiro-tmp ghcr.io/sky8282/hiro-manager:latest
-docker cp hiro-tmp:/app/Hiro-manager ./Hiro-manager
-docker cp hiro-tmp:/app/Hiro.py ./Hiro.py
-rm -rf ./hiro
-docker cp hiro-tmp:/app/hiro ./hiro
-docker rm hiro-tmp
-
-chmod +x /opt/hiro-manager/Hiro-manager
-```
-
-**3. 生成 `docker-compose.yml`（整目录挂载，运行数据与配置自动落盘到 `/opt/hiro-manager`）**
-
-```bash
 cat > /opt/hiro-manager/docker-compose.yml <<'EOF'
 services:
   hiro-manager:
@@ -193,13 +179,13 @@ services:
 EOF
 ```
 
-**4. 常用启停命令**
+**3. 常用启停与更新命令**
 
 ```bash
 # 前台启动（日志输出到终端，按 Ctrl + C 停止）
 cd /opt/hiro-manager && docker compose up
 
-# 后台启动（首次启动会在 /opt/hiro-manager 自动生成配置与数据文件）
+# 后台启动（首次启动会自动释放程序并生成配置与数据文件）
 cd /opt/hiro-manager && docker compose up -d
 
 # 查看实时日志
@@ -213,9 +199,10 @@ cd /opt/hiro-manager && docker compose stop
 
 # 停止并删除容器（保留 /opt/hiro-manager 下的配置与数据）
 cd /opt/hiro-manager && docker compose down
-```
 
-> 后续镜像更新时，执行 `docker pull ghcr.io/sky8282/hiro-manager:latest` 后重新运行第 2 步更新程序文件，再执行 `docker compose restart` 即可，不会覆盖已有的配置与数据库。
+# 拉取新镜像并一键更新（自动更新程序文件，保留已有配置与数据库）
+cd /opt/hiro-manager && docker compose pull && docker compose up -d
+```
 
 ## 工作原理与请求流程
 

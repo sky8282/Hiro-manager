@@ -154,7 +154,7 @@ The repository includes `.github/workflows/build.yml`. Open **Actions → Build 
 
 ### 6. Docker Deployment (GHCR)
 
-Check `push_docker` when running the GitHub Actions workflow to build and push multi-architecture images (`linux/amd64`, `linux/arm64`) to GHCR.
+Check `push_docker` when running the GitHub Actions workflow to build and push multi-architecture images (`linux/amd64`, `linux/arm64`) to GHCR. On each startup, the container automatically syncs `Hiro-manager`, `Hiro.py`, and `hiro/` into the mounted directory with no manual copying required.
 
 **1. Pull the Image**
 
@@ -162,25 +162,11 @@ Check `push_docker` when running the GitHub Actions workflow to build and push m
 docker pull ghcr.io/sky8282/hiro-manager:latest
 ```
 
-**2. Copy the Binary, `Hiro.py`, and `hiro/` Directory to `/opt/hiro-manager`**
+**2. Create the Directory and `docker-compose.yml` (Full Directory Mount for Persistent Config & Data)**
 
 ```bash
 mkdir -p /opt/hiro-manager && cd /opt/hiro-manager
 
-docker rm -f hiro-tmp 2>/dev/null || true
-docker create --name hiro-tmp ghcr.io/sky8282/hiro-manager:latest
-docker cp hiro-tmp:/app/Hiro-manager ./Hiro-manager
-docker cp hiro-tmp:/app/Hiro.py ./Hiro.py
-rm -rf ./hiro
-docker cp hiro-tmp:/app/hiro ./hiro
-docker rm hiro-tmp
-
-chmod +x /opt/hiro-manager/Hiro-manager
-```
-
-**3. Generate `docker-compose.yml` (Full Directory Mount for Persistent Config & Data)**
-
-```bash
 cat > /opt/hiro-manager/docker-compose.yml <<'EOF'
 services:
   hiro-manager:
@@ -193,13 +179,13 @@ services:
 EOF
 ```
 
-**4. Common Management Commands**
+**3. Common Management & Upgrade Commands**
 
 ```bash
 # Start in foreground (logs print to terminal; press Ctrl + C to stop)
 cd /opt/hiro-manager && docker compose up
 
-# Start in background (auto-generates config and runtime data in /opt/hiro-manager on first launch)
+# Start in background (auto-syncs runtime files and generates config/data in /opt/hiro-manager on first launch)
 cd /opt/hiro-manager && docker compose up -d
 
 # Follow live logs
@@ -213,9 +199,10 @@ cd /opt/hiro-manager && docker compose stop
 
 # Stop and remove container (preserves config and data in /opt/hiro-manager)
 cd /opt/hiro-manager && docker compose down
-```
 
-> To upgrade after pushing a newer image, run `docker pull ghcr.io/sky8282/hiro-manager:latest`, repeat Step 2 to update the runtime files, and run `docker compose restart` without overwriting existing configs or databases.
+# Pull the latest image and upgrade (updates runtime files while preserving existing configs and databases)
+cd /opt/hiro-manager && docker compose pull && docker compose up -d
+```
 
 ## Architecture & Request Flow
 
